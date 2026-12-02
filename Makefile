@@ -1,7 +1,8 @@
-# Phase 1 entry points. `make help` lists targets.
+# Entry points for every phase. `make help` lists targets.
 #
 # Regenerate every source from scratch:   make clean-sources sources
 # Fast dev-scale run (1% of customers):   make sources SAMPLE_PCT=1 TARGET_EVENTS=500000
+# Load everything into Snowflake RAW:     make ingest-all   (Phase 2)
 
 .DEFAULT_GOAL := help
 RUN := uv run --env-file .env
@@ -9,9 +10,12 @@ RUN := uv run --env-file .env
 TARGET_EVENTS ?= 20000000
 SAMPLE_PCT ?= 100
 WORKERS ?= 0
+CHUNK ?= month
 
 .PHONY: help setup up down generate load-postgres api validate sources clean-sources \
-        test test-integration lint format check-determinism
+        test test-integration test-snowflake lint format check-determinism \
+        snowflake-keygen snowflake-whoami snowflake-init seed-salesforce ingest ingest-all \
+        check-ingestion
 
 help:
 	@grep -E '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  %-18s %s\n", $$1, $$2}'
@@ -53,6 +57,9 @@ test: ## Unit tests (no Docker needed)
 test-integration: up ## Integration tests against the Docker Postgres
 	$(RUN) pytest -m integration
 
+test-snowflake: .env ## Integration tests against the Snowflake account in .env
+	$(RUN) pytest -m snowflake
+
 lint: ## ruff lint + format check
 	uv run ruff check .
 	uv run ruff format --check .
@@ -63,3 +70,28 @@ format: ## Apply ruff formatting and safe fixes
 
 check-determinism: ## Generate twice at dev scale (different worker counts), compare checksums
 	uv run python -m scripts.check_determinism
+
+# --- Phase 2: ingestion into Snowflake RAW ------------------------------------------
+
+snowflake-keygen: ## Create the service user's key pair (~/.snowflake) and print the public key
+	uv run python -m scripts.snowflake_keygen
+
+snowflake-whoami: .env ## Check the Snowflake key-pair login
+	$(RUN) python -m ingestion.cli whoami
+
+snowflake-init: .env ## Create the RAW stage, file formats and tables (RECREATE=1 replaces tables)
+	$(RUN) python -m ingestion.cli init $(if $(RECREATE),--recreate,)
+
+seed-salesforce: .env ## Upsert the 1,000 generated contacts into the Salesforce org
+	$(RUN) python -m sources.salesforce.seed_contacts
+
+ingest: .env ## Load one source: make ingest SOURCE=helpdesk [START=2017-01-01 END=2017-02-01 CHUNK=day]
+	@test -n "$(SOURCE)" || (echo "Set SOURCE (postgres, helpdesk, marketing, usage_logs, fx, salesforce, all)"; exit 1)
+	$(RUN) python -m ingestion.cli load --source $(SOURCE) --chunk $(CHUNK) \
+		$(if $(START),--start $(START),) $(if $(END),--end $(END),)
+
+ingest-all: .env ## Load every source for the whole simulated history
+	$(RUN) python -m ingestion.cli load --source all --chunk $(CHUNK)
+
+check-ingestion: .env ## Phase 2 done-when: load everything twice, compare counts, reconcile with sources
+	$(RUN) python -m scripts.check_ingestion

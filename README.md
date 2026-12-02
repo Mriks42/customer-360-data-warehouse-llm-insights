@@ -29,7 +29,7 @@ real.
 | Phase | Status |
 |---|---|
 | 1. Sources: Postgres, generators, mock helpdesk API | **Done** |
-| 2. Ingestion into Snowflake `raw` | Not started |
+| 2. Ingestion into Snowflake `raw` | **Done** |
 | 3. PySpark sessionization of usage logs | Not started |
 | 4. dbt: staging, identity resolution, star schema, Customer 360 mart | Not started |
 | 5. Airflow + CI | Not started |
@@ -60,6 +60,14 @@ on a 10-core laptop). For a fast dev-scale run: `make sources SAMPLE_PCT=1 TARGE
 | `make check-determinism` | Generate twice, compare every file's sha256 |
 | `make test` / `make test-integration` / `make lint` | Unit tests / Postgres tests / ruff |
 | `make clean-sources` | Stop containers, delete the Postgres volume and all generated data |
+| `make seed-salesforce` | Upsert the 1,000 generated contacts into the Salesforce org (Phase 2) |
+| `make ingest-all` | Load every source into Snowflake `RAW` for the whole simulated history |
+| `make ingest SOURCE=helpdesk START=2017-11-01 END=2017-12-01 CHUNK=day` | Load one source for one window |
+| `make check-ingestion` | Load everything twice, compare counts, reconcile with the sources (PASS/FAIL) |
+| `make test-snowflake` | Small integration tests against the Snowflake account in `.env` |
+
+Phase 2 needs two free accounts (Salesforce Developer Edition and a Snowflake trial); the
+one-time setup is in [Phase 2: How to run](#how-to-run).
 
 ---
 
@@ -247,13 +255,215 @@ plus 3 Postgres integration tests (`make test-integration`).
 - Generated text and behavior are rule-based and simpler than real customers. Analyses of
   generated sources describe the rules, not the market.
 
+---
+
+## Phase 2: Ingestion into Snowflake
+
+### What was built
+
+Every source lands in `CUSTOMER_360.RAW`, incrementally, and re-running any load never
+creates duplicates. Row counts are from the latest verification run.
+
+| Source | Read with | Loaded | Raw table(s) | Rows |
+|---|---|---|---|---|
+| Postgres `orders`, `order_items`, `order_payments` | SQL, window on `orders.updated_at`; items and payments travel with their order | incremental | `POSTGRES_ORDERS`, `…_ORDER_ITEMS`, `…_ORDER_PAYMENTS` | 99,441 / 112,650 / 103,886 |
+| Postgres `order_reviews` | SQL, window on `review_answer_timestamp` | incremental | `POSTGRES_ORDER_REVIEWS` | 99,224 |
+| Postgres products, sellers, categories, geolocation, customers, accounts | whole table (no change timestamp) | full reload | `POSTGRES_*` (6 tables) | 1,231,817 |
+| Helpdesk API | cursor pages, retries on 429 and 5xx | incremental (`updated_at`) | `HELPDESK_TICKETS` | 18,681 |
+| Marketing exports | daily CSV files | incremental (file date) | `MARKETING_*` (4 tables) | 684,942 |
+| Usage logs | daily gzip JSON-lines files | **stage only, no table** | `@RAW.LANDING/usage_logs/` | 1,548 files, 1.03 GB |
+| Salesforce Contacts | SOQL, OAuth client credentials | full reload | `SALESFORCE_CONTACTS` | 1,000 |
+| FX rates BRL→USD | Frankfurter API (ECB reference rates) | incremental (rate date) | `FX_RATES` | 555 business days |
+
+Before ingestion, `make seed-salesforce` writes the 1,000 generated contacts into a
+Salesforce Developer Edition org with a Bulk API 2.0 upsert matched on `Contact_Key__c`
+(an External ID holding the lowercased email). Running it twice still leaves exactly 1,000
+contacts. Ingestion then reads them back like any CRM extract.
+
+### Why Snowflake, not BigQuery
+
+The plan started on BigQuery and switched to Snowflake before any cloud code existed.
+Snowflake's trial needs no payment card; the trade-off is that it has no permanent free tier
+(30 days or $400 of usage), so cost guards matter more (below). Snowflake's **internal
+stage** replaces a separate object store (GCS/S3) as the file landing zone, so the project
+needs one cloud account instead of two.
+
+### One load pattern for every source
+
+```
+extract window [start, end) ──► file ──PUT──► @RAW.LANDING ──COPY INTO──► temporary table
+                                                                              │ rows loaded = rows extracted?
+                                                                              ▼ (if not: roll back, mark failed)
+           BEGIN;  DELETE raw rows in [start, end);  INSERT from temporary table;  COMMIT;
+                                                                              │
+                                                              RAW.LOAD_LOG: counts, status, timings
+```
+
+- **Replace by the data's own timestamp.** Incremental raw tables carry `_WINDOW_KEY`, the
+  source value the window filters on (e.g. `orders.updated_at`). The DELETE removes exactly
+  the raw rows in `[start, end)`, and the extract contains exactly the source rows in that
+  range. So re-running any window is safe, *and the window size doesn't change the result*:
+  daily windows for a scheduler, monthly windows or one window for a backfill.
+- **DELETE + INSERT in one transaction, not MERGE.** MERGE needs a unique key, and some raw
+  tables have none (Olist `review_id`s repeat). Readers see the old rows or the new ones,
+  never a half-loaded table. Full-reload tables use the same code without a WHERE clause.
+- **A fresh temporary table per load.** `COPY INTO` remembers which files it loaded into a
+  table (for 64 days) and skips them. A new table has no such memory, so idempotency comes
+  from the window replace, not from COPY's bookkeeping, which would break after 64 days or
+  when a corrected file is re-exported under the same name.
+- **Counts are checked before COMMIT**, and `LOAD_LOG` gets its final status inside the same
+  transaction as the data, so the log and the table can't disagree. A `running` row is
+  written before extraction starts, so failed extractions are recorded too.
+- **Usage logs** are files, not a table: for each day in the window the stage folder is
+  emptied, then re-uploaded. Spark (Phase 3) builds sessions from them; raw events never
+  become warehouse tables. They can still be queried in place, without loading:
+  `SELECT $1:event_type, COUNT(*) FROM @RAW.LANDING/usage_logs/dt=2017-11-24/ (FILE_FORMAT => 'RAW.FF_JSON') GROUP BY 1;`
+
+### Design decisions inside the pattern
+
+- **Raw keeps each source's own types.** Postgres lands as typed columns via Parquet (types
+  travel with the data; no CSV quoting or NULL ambiguity, which matters because Olist review
+  text has commas, quotes and newlines). Marketing CSVs land as text, so a format surprise
+  from an outside platform never fails a load; casting and tests happen in dbt. API
+  responses land as the original JSON in a `VARIANT` column, so new or nested fields (ticket
+  comments) never break loading.
+- **The raw DDL is the contract.** [ingestion/sql/raw_tables.sql](ingestion/sql/raw_tables.sql)
+  is the only place raw columns are defined. Postgres extracts `SELECT` exactly those
+  columns, Parquet files are written with those types, and every marketing file's header and
+  row width are checked against them before upload. A renamed or dropped source column
+  fails loudly instead of loading NULLs or shifting values.
+- **Windows use each source's own clock.** Postgres stores São Paulo local time with no
+  offset, so its windows are São Paulo days; the other sources use UTC days. Each source's
+  windows still tile with no gaps, and dbt converts everything to UTC in Phase 4.
+- **Where incremental, where full reload.** Incremental only where a trustworthy change
+  timestamp exists (or a parent row has one). Tables without one are small and reloaded in
+  full; guessing at changes would silently miss updates. Salesforce is reloaded in full too:
+  1,000 rows, and a snapshot also reflects deleted contacts, which a "changed since" query
+  would miss. dbt snapshots will build the change history on top.
+
+### Traps found while building
+
+- **The FX API's weekend fallback.** Asked for a window containing only Saturday and
+  Sunday, Frankfurter returns the previous Friday's rate. That date is outside the window,
+  so the window's DELETE wouldn't cover it and Friday would be duplicated. The extractor
+  keeps only dates inside `[start, end)`. Weekends and holidays have no ECB rate at all;
+  dbt carries the last rate forward.
+- **Salesforce state picklists.** This org has State and Country picklists enabled, which
+  rejects a free-text state like `RJ` without a country. The seed script reads the org's
+  field list and sends `MailingCountryCode=BR` + `MailingStateCode` instead. Consequence for
+  dbt: `MailingState` holds the state *name* ("Rio de Janeiro"); use `MailingStateCode`.
+- **Floats only look rounded.** Snowflake prints `FLOAT` values cast to text with fewer
+  digits (`-23.575122891`); the stored value is the exact double (`-23.575122890645748`),
+  confirmed with an equality check against Postgres.
+
+### Security
+
+- **Snowflake:** the pipeline signs in as `SVC_C360_LOADER`, a `TYPE = SERVICE` user that
+  cannot use a password at all, with an RSA key pair. Snowflake stores only the public key;
+  the private key is encrypted and lives outside the repo (`make snowflake-keygen`). Its
+  role `C360_LOADER` can use one warehouse and create objects in one schema, nothing else.
+  Account setup is a reviewable script: [ingestion/sql/setup_snowflake.sql](ingestion/sql/setup_snowflake.sql).
+- **Salesforce:** an External Client App with the OAuth 2.0 client credentials flow and
+  only the `api` scope. The pipeline holds a revocable consumer key and secret, never a
+  password. The app runs as the org's admin user because a Developer Edition has only two
+  full licenses; a company would use a dedicated integration user with fewer permissions.
+- Secrets live only in `.env` (gitignored); `.env.example` lists the names.
+
+### Cost guards
+
+- An account-level resource monitor: 10 credits a month, email at 50% and 80%, warehouses
+  suspended at 100%. It covers warehouse compute only, not storage or serverless features.
+- One X-Small warehouse that suspends after 60 idle seconds, with a 10-minute statement
+  timeout.
+- Measured: all Phase 2 work on Snowflake (the integration tests, a one-month smoke test,
+  and the full verification below, which loads every source twice in about 47 minutes) used
+  **1.363 credits** on `C360_WH` and none anywhere else, per `WAREHOUSE_METERING_HISTORY`
+  read shortly after the run.
+
+### Performance
+
+The monthly-window run made 293 loads in 35 minutes; the one-window run made 18 loads in 11
+minutes, most of it re-uploading the 1.2 GB of files. The median load took 4.3 seconds, and
+nearly all of that is round trips: about a dozen small statements (create temporary table,
+PUT, COPY, BEGIN, DELETE, INSERT, log, COMMIT…) at roughly 0.4 seconds each on an X-Small
+warehouse, not data volume. Ways to speed up a backfill: larger windows (as run 2 shows),
+fewer statements per load, and loading independent tables in parallel.
+
+### Verification
+
+`make check-ingestion` ([scripts/check_ingestion.py](scripts/check_ingestion.py)) loads every
+source for the whole simulated history in month windows, counts everything, loads it all
+again as **one** window, counts again, and then counts the same window in each source
+system. Latest run: **all 25 checks passed.**
+
+| Check | Snowflake | Source system |
+|---|---|---|
+| Row counts, 17 raw tables, after run 1 (month windows) | 2,352,196 in total | identical, table by table |
+| Row counts after run 2 (one window) | identical to run 1, table by table | |
+| Usage-log files in the stage, after each run | 1,548 | 1,548 local files |
+| `SUM(payment_value)` | 16,008,872.12 | 16,008,872.12 (Postgres) |
+| `SUM(price)` / `SUM(freight_value)` | 13,591,643.70 / 2,251,909.54 | identical (Postgres) |
+| Earliest purchase / latest delivery | 2016-09-04 21:15:19 / 2018-10-17 13:22:46 | identical (Postgres) |
+| Loads not `succeeded` in `LOAD_LOG` (both runs) | 0 | |
+
+Identical counts across runs show that re-running is safe and that chunk size doesn't
+matter; matching sums and timestamps show that types survived the trip (Parquet DECIMAL
+stays exact, timestamps aren't shifted by time zones).
+
+Tests: 78 new unit tests (150 in total) that need neither Snowflake nor Docker. The loader's
+transaction logic runs against a fake connection that records every statement; the
+helpdesk client runs against the real FastAPI app in-process, including rate limiting with a
+fake clock. Plus 15 new Postgres integration tests (`make test-integration`), among them
+"monthly windows cover every row exactly once", and 2 Snowflake integration tests
+(`make test-snowflake`).
+
+### How to run
+
+One-time setup (each step is a form or a script; secrets go only into `.env`):
+
+1. **Salesforce Developer Edition** (free, no card): on Contact, add `Tier__c` (picklist
+   Platinum/Gold/Silver, restricted), `Account_Manager__c` (text 80), `Customer_Since__c`
+   (date), and `Contact_Key__c` (text 80, unique case-insensitive, External ID). Create an
+   External Client App with OAuth enabled, scope `api`, the client credentials flow, and a
+   Run As user. Put `SALESFORCE_DOMAIN`, `SALESFORCE_CONSUMER_KEY` and
+   `SALESFORCE_CONSUMER_SECRET` in `.env`, then run `make seed-salesforce`.
+2. **Snowflake trial** (no card): `make snowflake-keygen` creates the key pair and prints
+   the `ALTER USER` line; paste it into [setup_snowflake.sql](ingestion/sql/setup_snowflake.sql)
+   and run the script in a Snowsight worksheet as ACCOUNTADMIN. Put the account identifier
+   and object names in `.env` (see `.env.example`).
+3. `make snowflake-whoami` (checks the key-pair login), then `make snowflake-init`
+   (creates the stage, file formats and raw tables).
+
+Then: `make ingest-all`, or `make ingest SOURCE=… START=… END=… CHUNK=…` for one source
+and window; `make check-ingestion` to verify. Postgres and the helpdesk API must be running
+(`make up api`).
+
+### Known limitations
+
+- **Salesforce may delete a Developer Edition org after 45 days without a login.** Log in
+  at least monthly.
+- **Postgres holds Olist's final state**, so each order is extracted once, in the window of
+  its last update. A live OLTP database would also produce earlier versions; the raw table
+  would keep them and staging would pick the latest.
+- The usage-log stage replace (empty folder, then upload) isn't atomic like a transaction;
+  a re-run converges to the same files.
+- A process killed mid-load leaves a `running` row in `LOAD_LOG`; the data is unchanged,
+  because the transaction never committed.
+- Loads run one after another, so a monthly backfill is dominated by per-statement latency.
+- The Snowflake trial ends after 30 days or $400 of usage; after that a card is needed.
+
 ## Repo layout
 
 ```
 generators/          identity spine, crm, tickets, marketing, usage logs, pipeline, manifest
 sources/postgres/    schema.sql + COPY loader
 sources/helpdesk_api FastAPI app, keyset pagination, Dockerfile
-scripts/             validate_sources.py, check_determinism.py
-tests/               unit tests + fixtures/olist (hand-made edge cases), Postgres integration tests
+sources/salesforce/  seed_contacts.py: upsert the generated contacts into the org
+ingestion/           snowflake_io.py (the load pattern), one module per source, cli.py
+ingestion/sql/       setup_snowflake.sql (account setup), raw_tables.sql (the raw contract)
+scripts/             validate_sources.py, check_determinism.py, snowflake_keygen.py,
+                     check_ingestion.py
+tests/               unit tests + fixtures/olist (hand-made edge cases), Postgres and
+                     Snowflake integration tests
 data/                (gitignored) olist/ inputs, generated/, landing/
 ```

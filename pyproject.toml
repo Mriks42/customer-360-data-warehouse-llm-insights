@@ -9,12 +9,17 @@ dependencies = [
     "fastapi>=0.115",          # mock helpdesk API
     "uvicorn>=0.30",           # ASGI server for the helpdesk API
     "psycopg[binary]>=3.2",    # Postgres driver (COPY-based Olist loader, validation)
+    "snowflake-connector-python>=3.12",
+    "simple-salesforce>=1.12",
+    "pyarrow>=17",
+    "cryptography>=43",
+    "httpx>=0.27",
 ]
 
 [dependency-groups]
 dev = [
     "pytest>=8",
-    "httpx>=0.27",             # required by FastAPI's TestClient
+    # required by FastAPI's TestClient
     "ruff>=0.6",
 ]
 
@@ -25,8 +30,11 @@ package = false
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
-addopts = "--import-mode=importlib -m 'not integration'"
-markers = ["integration: needs running Docker services (run with: make test-integration)"]
+addopts = "--import-mode=importlib -m 'not integration and not snowflake'"
+markers = [
+    "integration: needs running Docker services (run with: make test-integration)",
+    "snowflake: needs a Snowflake account configured in .env (run with: make test-snowflake)",
+]
 
 [tool.ruff]
 line-length = 100

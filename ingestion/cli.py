@@ -1,0 +1,182 @@
+"""Command line for Phase 2 ingestion. Airflow (Phase 5) will call `load_source` directly.
+
+    python -m ingestion.cli whoami                      # check the Snowflake login
+    python -m ingestion.cli init [--recreate]           # create stage, file formats, raw tables
+    python -m ingestion.cli load --source all           # everything, full simulated history
+    python -m ingestion.cli load --source helpdesk --start 2017-11-01 --end 2017-12-01 --chunk day
+
+Incremental sources are loaded window by window (`--chunk`: day, month or all); full-reload
+sources (Postgres reference tables, Salesforce) load once per run regardless of the window.
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import sys
+from collections.abc import Callable
+from functools import partial
+from pathlib import Path
+from typing import Any
+
+from generators.config import default_paths
+from ingestion import fx, helpdesk, marketing, postgres, salesforce, usage_logs
+from ingestion.config import HelpdeskSettings, SalesforceSettings, SnowflakeSettings
+from ingestion.ddl import DDL_PATH
+from ingestion.snowflake_io import (
+    LoadResult,
+    RawLoader,
+    TableLoad,
+    connect,
+    execute_script,
+    quiet_library_logs,
+)
+from ingestion.windows import Chunk, Window, parse_date, simulated_history
+
+log = logging.getLogger("ingestion")
+SOURCES = ("postgres", "helpdesk", "marketing", "usage_logs", "fx", "salesforce")
+
+
+def _marketing_extract(
+    marketing_dir: Path, table: str, window: Window, load_id: str, workdir: Path
+):
+    return marketing.extract(marketing_dir, table, window)
+
+
+def load_postgres(loader: RawLoader, window: Window, chunk: Chunk) -> list[LoadResult]:
+    from sources.postgres.load_olist import connect as pg_connect
+
+    results = []
+    with pg_connect() as conn:
+        for t in postgres.PG_TABLES:
+            if t.incremental:
+                for w in window.chunks(chunk):
+                    job = TableLoad(postgres.SOURCE, t.raw_table, w)
+                    results.append(loader.run(job, partial(postgres.extract, conn, t, w)))
+            else:
+                job = TableLoad(postgres.SOURCE, t.raw_table, None)
+                results.append(loader.run(job, partial(postgres.extract, conn, t, None)))
+    return results
+
+
+def load_helpdesk(loader: RawLoader, window: Window, chunk: Chunk) -> list[LoadResult]:
+    s = HelpdeskSettings.from_env()
+    client = helpdesk.HelpdeskClient.from_settings(s.url, s.token)
+    return [
+        loader.run(
+            TableLoad(helpdesk.SOURCE, helpdesk.RAW_TABLE, w), partial(helpdesk.extract, client, w)
+        )
+        for w in window.chunks(chunk)
+    ]
+
+
+def load_marketing(loader: RawLoader, window: Window, chunk: Chunk) -> list[LoadResult]:
+    root = default_paths().marketing
+    return [
+        loader.run(
+            TableLoad(marketing.SOURCE, marketing.raw_table(table), w),
+            partial(_marketing_extract, root, table, w),
+        )
+        for table in marketing.TABLES
+        for w in window.chunks(chunk)
+    ]
+
+
+def load_usage_logs(loader: RawLoader, window: Window, chunk: Chunk) -> list[LoadResult]:
+    root = default_paths().usage_logs
+    results = []
+    for w in window.chunks(chunk):
+        uploads, folders = usage_logs.plan_uploads(root, w)
+        job = TableLoad(usage_logs.SOURCE, usage_logs.TABLE_LABEL, w)
+        results.append(loader.replace_stage_files(job, usage_logs.STAGE_ROOT, uploads, folders))
+    return results
+
+
+def load_fx(loader: RawLoader, window: Window, chunk: Chunk) -> list[LoadResult]:
+    getter = fx.default_getter()
+    return [
+        loader.run(TableLoad(fx.SOURCE, fx.RAW_TABLE, w), partial(fx.extract, getter, w))
+        for w in window.chunks(chunk)
+    ]
+
+
+def load_salesforce(loader: RawLoader, window: Window, chunk: Chunk) -> list[LoadResult]:
+    sf = salesforce.connect(SalesforceSettings.from_env())
+    job = TableLoad(salesforce.SOURCE, salesforce.RAW_TABLE, None)
+    return [loader.run(job, partial(salesforce.extract, sf))]
+
+
+LOADERS: dict[str, Callable[[RawLoader, Window, Chunk], list[LoadResult]]] = {
+    "postgres": load_postgres,
+    "helpdesk": load_helpdesk,
+    "marketing": load_marketing,
+    "usage_logs": load_usage_logs,
+    "fx": load_fx,
+    "salesforce": load_salesforce,
+}
+
+
+def load_source(loader: RawLoader, source: str, window: Window, chunk: Chunk) -> list[LoadResult]:
+    return LOADERS[source](loader, window, chunk)
+
+
+def init_raw(conn: Any, recreate: bool = False) -> None:
+    sql = DDL_PATH.read_text()
+    if recreate:  # tables only: the stage (and its files) is never replaced
+        sql = sql.replace("CREATE TABLE IF NOT EXISTS", "CREATE OR REPLACE TABLE")
+    execute_script(conn, sql)
+
+
+def whoami(conn: Any) -> tuple:
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT CURRENT_ACCOUNT(), CURRENT_USER(), CURRENT_ROLE(), CURRENT_WAREHOUSE(), "
+        "CURRENT_DATABASE(), CURRENT_SCHEMA()"
+    )
+    return cur.fetchone()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python -m ingestion.cli", description=__doc__.split("\n")[0]
+    )
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("whoami", help="check the Snowflake key-pair login")
+    p_init = sub.add_parser("init", help="create the stage, file formats and raw tables")
+    p_init.add_argument("--recreate", action="store_true", help="replace raw tables (data is lost)")
+    p_load = sub.add_parser("load", help="load one source, or all")
+    p_load.add_argument("--source", choices=[*SOURCES, "all"], required=True)
+    history = simulated_history()
+    p_load.add_argument("--start", type=parse_date, default=history.start)
+    p_load.add_argument("--end", type=parse_date, default=history.end, help="exclusive")
+    p_load.add_argument("--chunk", choices=["day", "month", "all"], default="month")
+    args = parser.parse_args(argv)
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
+    quiet_library_logs()
+    with connect(SnowflakeSettings.from_env()) as conn:
+        if args.cmd == "whoami":
+            account, user, role, wh, db, schema = whoami(conn)
+            print(f"account={account} user={user} role={role} warehouse={wh}")
+            print(f"database={db} schema={schema}")
+            return 0
+        if args.cmd == "init":
+            init_raw(conn, args.recreate)
+            print(f"Applied {DDL_PATH.name} (recreate={args.recreate})")
+            return 0
+
+        loader = RawLoader(conn)
+        window = Window(args.start, args.end)
+        sources = SOURCES if args.source == "all" else (args.source,)
+        results: list[LoadResult] = []
+        for source in sources:
+            log.info("=== %s %s", source, window)
+            results += load_source(loader, source, window, args.chunk)
+        rows = sum(r.rows_loaded for r in results)
+        files = sum(r.files for r in results)
+        print(f"Done: {len(results)} loads, {rows:,} rows, {files:,} files uploaded.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
