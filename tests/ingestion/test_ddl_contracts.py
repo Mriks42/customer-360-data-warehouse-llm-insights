@@ -25,7 +25,7 @@ def postgres_columns() -> dict[str, list[str]]:
 
 def test_ddl_parser_reads_every_table_with_metadata_columns():
     tables = ddl.raw_tables()
-    assert "LOAD_LOG" in tables and len(tables) == 18
+    assert "LOAD_LOG" in tables and len(tables) == 20
     for name, cols in tables.items():
         if name != "LOAD_LOG":
             assert [c for c, _ in cols][-2:] == ["_LOAD_ID", "_LOADED_AT"], name
@@ -44,6 +44,8 @@ def test_window_keys_exist_exactly_on_incremental_tables():
     for name in ("HELPDESK_TICKETS", "FX_RATES", "MARKETING_EMAIL_EVENTS"):
         assert ddl.has_window_key(name)
     assert not ddl.has_window_key("SALESFORCE_CONTACTS")  # full reload
+    assert ddl.has_window_key("USAGE_SESSIONS")  # Spark output, by São Paulo day
+    assert not ddl.has_window_key("USAGE_CUSTOMER_DAILY")  # rebuilt and reloaded in full
 
 
 def test_marketing_raw_tables_match_the_export_headers():

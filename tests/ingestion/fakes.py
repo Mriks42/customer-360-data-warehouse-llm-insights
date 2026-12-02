@@ -41,7 +41,8 @@ class FakeCursor:
         elif verb == "DELETE":
             self.rowcount = self.conn.delete_rowcount
         elif verb == "INSERT" and "SELECT * FROM" in sql:
-            self.rowcount = self.conn.insert_rowcount
+            scripted = self.conn.insert_rowcounts
+            self.rowcount = scripted.pop(0) if scripted else self.conn.insert_rowcount
         elif verb == "LIST":
             self._rows = list(self.conn.list_rows)
         return self
@@ -60,6 +61,7 @@ class FakeCursor:
 class FakeConnection:
     copy_rows: list[int] = field(default_factory=list)
     insert_rowcount: int = 0
+    insert_rowcounts: list[int] = field(default_factory=list)  # per INSERT, in order (optional)
     delete_rowcount: int = 0
     put_status: str = "UPLOADED"
     fail_on: str | None = None  # regex: raise when a statement matches

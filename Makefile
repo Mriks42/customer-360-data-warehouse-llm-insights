@@ -3,6 +3,7 @@
 # Regenerate every source from scratch:   make clean-sources sources
 # Fast dev-scale run (1% of customers):   make sources SAMPLE_PCT=1 TARGET_EVENTS=500000
 # Load everything into Snowflake RAW:     make ingest-all   (Phase 2)
+# Sessions + daily usage features:        make spark-usage load-usage   (Phase 3)
 
 .DEFAULT_GOAL := help
 RUN := uv run --env-file .env
@@ -15,7 +16,7 @@ CHUNK ?= month
 .PHONY: help setup up down generate load-postgres api validate sources clean-sources \
         test test-integration test-snowflake lint format check-determinism \
         snowflake-keygen snowflake-whoami snowflake-init seed-salesforce ingest ingest-all \
-        check-ingestion
+        check-ingestion spark-usage load-usage check-usage check-usage-snowflake
 
 help:
 	@grep -E '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  %-18s %s\n", $$1, $$2}'
@@ -86,7 +87,7 @@ seed-salesforce: .env ## Upsert the 1,000 generated contacts into the Salesforce
 	$(RUN) python -m sources.salesforce.seed_contacts
 
 ingest: .env ## Load one source: make ingest SOURCE=helpdesk [START=2017-01-01 END=2017-02-01 CHUNK=day]
-	@test -n "$(SOURCE)" || (echo "Set SOURCE (postgres, helpdesk, marketing, usage_logs, fx, salesforce, all)"; exit 1)
+	@test -n "$(SOURCE)" || (echo "Set SOURCE (postgres, helpdesk, marketing, usage_logs, fx, salesforce, usage_features, all)"; exit 1)
 	$(RUN) python -m ingestion.cli load --source $(SOURCE) --chunk $(CHUNK) \
 		$(if $(START),--start $(START),) $(if $(END),--end $(END),)
 
@@ -95,3 +96,21 @@ ingest-all: .env ## Load every source for the whole simulated history
 
 check-ingestion: .env ## Phase 2 done-when: load everything twice, compare counts, reconcile with sources
 	$(RUN) python -m scripts.check_ingestion
+
+# --- Phase 3: PySpark sessions and daily usage features -----------------------------
+# Spark needs Java 21 (brew install openjdk@21). spark/session.py finds Homebrew's JDK on
+# its own; set JAVA_HOME to use another one. START/END are São Paulo days.
+
+spark-usage: ## Raw usage logs -> sessions + customer daily (Parquet in data/spark) [START= END= CHUNK=month]
+	uv run python -m spark.job --chunk $(CHUNK) \
+		$(if $(START),--start $(START),) $(if $(END),--end $(END),)
+
+load-usage: .env ## Load Spark's output into RAW.USAGE_SESSIONS / USAGE_CUSTOMER_DAILY [START= END= CHUNK=month]
+	$(RUN) python -m ingestion.cli load --source usage_features --chunk $(CHUNK) \
+		$(if $(START),--start $(START),) $(if $(END),--end $(END),)
+
+check-usage: ## Phase 3 checks on the full data, local only (after make spark-usage)
+	uv run python -m scripts.check_usage
+
+check-usage-snowflake: .env ## Phase 3 checks: local, then load into Snowflake twice and compare
+	$(RUN) python -m scripts.check_usage --snowflake

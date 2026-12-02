@@ -282,3 +282,67 @@ CREATE TABLE IF NOT EXISTS FX_RATES (
     _LOAD_ID VARCHAR(32),
     _LOADED_AT TIMESTAMP_TZ
 );
+
+-- ---------------------------------------------------------------------------------------
+-- Usage features, built by Spark (Phase 3) from the raw usage logs in the stage. Raw
+-- events never become a table; only these two do. From dbt's point of view they are
+-- sources produced outside dbt, like every other table in RAW.
+-- Days are São Paulo calendar days: a session counts, whole, toward the day it starts.
+-- ---------------------------------------------------------------------------------------
+
+-- One row per session (one device's events with no gap over 30 minutes).
+-- Incremental: window key = ACTIVITY_DATE. Spark writes these exact columns (contract test).
+CREATE TABLE IF NOT EXISTS USAGE_SESSIONS (
+    SESSION_ID VARCHAR(32),
+    DEVICE_ID VARCHAR(36),
+    PLATFORM VARCHAR,
+    ACTIVITY_DATE DATE,
+    SESSION_START TIMESTAMP_TZ,
+    SESSION_END TIMESTAMP_TZ,
+    DURATION_SECONDS NUMBER(12, 3),
+    EVENT_COUNT NUMBER(10, 0),
+    PAGE_VIEWS NUMBER(10, 0),
+    PRODUCT_VIEWS NUMBER(10, 0),
+    SEARCHES NUMBER(10, 0),
+    ADD_TO_CARTS NUMBER(10, 0),
+    REMOVE_FROM_CARTS NUMBER(10, 0),
+    CHECKOUTS_STARTED NUMBER(10, 0),
+    LOGINS NUMBER(10, 0),
+    PURCHASES NUMBER(10, 0),
+    DISTINCT_PRODUCTS_VIEWED NUMBER(10, 0),
+    ORDER_IDS ARRAY,
+    LANDING_PAGE VARCHAR,
+    UTM_SOURCE VARCHAR,
+    UTM_MEDIUM VARCHAR,
+    UTM_CAMPAIGN VARCHAR,
+    SESSION_USER_HASH VARCHAR(64),
+    LOGIN_USER_COUNT NUMBER(10, 0),
+    CROSSES_MIDNIGHT BOOLEAN,
+    _WINDOW_KEY DATE,
+    _LOAD_ID VARCHAR(32),
+    _LOADED_AT TIMESTAMP_TZ
+);
+
+-- One row per São Paulo day and user_hash (sha256 of the email, as on login events).
+-- Additive counts only, so any period is a SUM (DEVICES is the exception: distinct per day).
+-- Full reload every run: a login today can re-attribute a device's earlier anonymous sessions.
+CREATE TABLE IF NOT EXISTS USAGE_CUSTOMER_DAILY (
+    ACTIVITY_DATE DATE,
+    USER_HASH VARCHAR(64),
+    SESSIONS NUMBER(10, 0),
+    SESSIONS_LOGGED_IN NUMBER(10, 0),
+    SESSIONS_STITCHED NUMBER(10, 0),
+    DEVICES NUMBER(10, 0),
+    ACTIVE_SECONDS NUMBER(14, 3),
+    EVENTS NUMBER(10, 0),
+    PRODUCT_VIEWS NUMBER(10, 0),
+    SEARCHES NUMBER(10, 0),
+    ADD_TO_CARTS NUMBER(10, 0),
+    CHECKOUTS_STARTED NUMBER(10, 0),
+    PURCHASES NUMBER(10, 0),
+    CART_ABANDON_SESSIONS NUMBER(10, 0),
+    EMAIL_SESSIONS NUMBER(10, 0),
+    PAID_SESSIONS NUMBER(10, 0),
+    _LOAD_ID VARCHAR(32),
+    _LOADED_AT TIMESTAMP_TZ
+);

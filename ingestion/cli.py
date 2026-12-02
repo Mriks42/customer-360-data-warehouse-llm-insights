@@ -4,9 +4,14 @@
     python -m ingestion.cli init [--recreate]           # create stage, file formats, raw tables
     python -m ingestion.cli load --source all           # everything, full simulated history
     python -m ingestion.cli load --source helpdesk --start 2017-11-01 --end 2017-12-01 --chunk day
+    python -m ingestion.cli load --source usage_features   # Spark output (Phase 3)
 
 Incremental sources are loaded window by window (`--chunk`: day, month or all); full-reload
 sources (Postgres reference tables, Salesforce) load once per run regardless of the window.
+
+`usage_features` is Spark's output, not a source system: it's loaded after the Spark job, so
+`--source all` leaves it out. Its windows are São Paulo days, and its default window is the
+history in São Paulo days, which starts the evening before the UTC history does.
 """
 
 from __future__ import annotations
@@ -20,7 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from generators.config import default_paths
-from ingestion import fx, helpdesk, marketing, postgres, salesforce, usage_logs
+from ingestion import fx, helpdesk, marketing, postgres, salesforce, usage_features, usage_logs
 from ingestion.config import HelpdeskSettings, SalesforceSettings, SnowflakeSettings
 from ingestion.ddl import DDL_PATH
 from ingestion.snowflake_io import (
@@ -32,9 +37,12 @@ from ingestion.snowflake_io import (
     quiet_library_logs,
 )
 from ingestion.windows import Chunk, Window, parse_date, simulated_history
+from spark.paths import default_spark_paths
+from spark.read_plan import simulated_history as usage_history
 
 log = logging.getLogger("ingestion")
 SOURCES = ("postgres", "helpdesk", "marketing", "usage_logs", "fx", "salesforce")
+DERIVED = ("usage_features",)  # built by the Spark job from usage_logs; not part of "all"
 
 
 def _marketing_extract(
@@ -106,6 +114,10 @@ def load_salesforce(loader: RawLoader, window: Window, chunk: Chunk) -> list[Loa
     return [loader.run(job, partial(salesforce.extract, sf))]
 
 
+def load_usage_features(loader: RawLoader, window: Window, chunk: Chunk) -> list[LoadResult]:
+    return usage_features.load(loader, default_spark_paths(), window, chunk)
+
+
 LOADERS: dict[str, Callable[[RawLoader, Window, Chunk], list[LoadResult]]] = {
     "postgres": load_postgres,
     "helpdesk": load_helpdesk,
@@ -113,7 +125,14 @@ LOADERS: dict[str, Callable[[RawLoader, Window, Chunk], list[LoadResult]]] = {
     "usage_logs": load_usage_logs,
     "fx": load_fx,
     "salesforce": load_salesforce,
+    "usage_features": load_usage_features,
 }
+
+
+def default_window(source: str) -> Window:
+    """The whole history in the source's own clock: São Paulo days for Spark's output, the
+    simulated UTC history otherwise."""
+    return usage_history().local_days() if source in DERIVED else simulated_history()
 
 
 def load_source(loader: RawLoader, source: str, window: Window, chunk: Chunk) -> list[LoadResult]:
@@ -145,10 +164,9 @@ def main(argv: list[str] | None = None) -> int:
     p_init = sub.add_parser("init", help="create the stage, file formats and raw tables")
     p_init.add_argument("--recreate", action="store_true", help="replace raw tables (data is lost)")
     p_load = sub.add_parser("load", help="load one source, or all")
-    p_load.add_argument("--source", choices=[*SOURCES, "all"], required=True)
-    history = simulated_history()
-    p_load.add_argument("--start", type=parse_date, default=history.start)
-    p_load.add_argument("--end", type=parse_date, default=history.end, help="exclusive")
+    p_load.add_argument("--source", choices=[*SOURCES, *DERIVED, "all"], required=True)
+    p_load.add_argument("--start", type=parse_date, help="default: start of the history")
+    p_load.add_argument("--end", type=parse_date, help="exclusive; default: end of the history")
     p_load.add_argument("--chunk", choices=["day", "month", "all"], default="month")
     args = parser.parse_args(argv)
 
@@ -166,10 +184,11 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         loader = RawLoader(conn)
-        window = Window(args.start, args.end)
         sources = SOURCES if args.source == "all" else (args.source,)
         results: list[LoadResult] = []
         for source in sources:
+            default = default_window(source)
+            window = Window(args.start or default.start, args.end or default.end)
             log.info("=== %s %s", source, window)
             results += load_source(loader, source, window, args.chunk)
         rows = sum(r.rows_loaded for r in results)

@@ -30,7 +30,7 @@ real.
 |---|---|
 | 1. Sources: Postgres, generators, mock helpdesk API | **Done** |
 | 2. Ingestion into Snowflake `raw` | **Done** |
-| 3. PySpark sessionization of usage logs | Not started |
+| 3. PySpark sessionization of usage logs | **Done** |
 | 4. dbt: staging, identity resolution, star schema, Customer 360 mart | Not started |
 | 5. Airflow + CI | Not started |
 | 6. LLM layer | Not started |
@@ -65,9 +65,13 @@ on a 10-core laptop). For a fast dev-scale run: `make sources SAMPLE_PCT=1 TARGE
 | `make ingest SOURCE=helpdesk START=2017-11-01 END=2017-12-01 CHUNK=day` | Load one source for one window |
 | `make check-ingestion` | Load everything twice, compare counts, reconcile with the sources (PASS/FAIL) |
 | `make test-snowflake` | Small integration tests against the Snowflake account in `.env` |
+| `make spark-usage` | Raw usage logs → sessions + daily customer features as Parquet (PySpark, Phase 3) |
+| `make load-usage` | Load the Spark output into `RAW.USAGE_SESSIONS` and `RAW.USAGE_CUSTOMER_DAILY` |
+| `make check-usage` / `make check-usage-snowflake` | Phase 3 checks on the full data / plus load twice and compare (PASS/FAIL) |
 
 Phase 2 needs two free accounts (Salesforce Developer Edition and a Snowflake trial); the
-one-time setup is in [Phase 2: How to run](#how-to-run).
+one-time setup is in [Phase 2: How to run](#how-to-run). Phase 3 needs Java 21
+(`brew install openjdk@21`).
 
 ---
 
@@ -452,6 +456,257 @@ and window; `make check-ingestion` to verify. Postgres and the helpdesk API must
 - Loads run one after another, so a monthly backfill is dominated by per-statement latency.
 - The Snowflake trial ends after 30 days or $400 of usage; after that a card is needed.
 
+## Phase 3: PySpark sessions and daily usage features
+
+### What was built
+
+The usage logs are the one source big enough for Spark: 19,988,753 clickstream events in
+1,548 gzip JSON files. A PySpark job turns them into sessions and daily features per
+customer, writes Parquet, and the Phase 2 loader puts the Parquet into two Snowflake tables.
+Raw events never become a table.
+
+```
+@RAW.LANDING / data/landing  usage_logs/dt=<UTC day>/*.jsonl.gz   20M events, stay as files
+        │  Spark: sessionize, window by window (incremental)
+        ▼
+data/spark/usage_sessions/dt=<São Paulo day>/  ──►  RAW.USAGE_SESSIONS          3,365,309 rows
+        │  Spark: link devices to customers, rebuilt in full every run
+        ▼
+data/spark/usage_customer_daily/               ──►  RAW.USAGE_CUSTOMER_DAILY      769,409 rows
+```
+
+The usage logs are **generated** (Phase 1), so sessions and features describe the
+generator's rules, not real customer behavior. For example, how many sessions get linked to
+a customer follows from the generator's login rates.
+
+### How Spark runs
+
+Local mode (`local[*]`): the driver and the executors are threads in one JVM, started by the
+Python process. There is no cluster; 20M events fit on a laptop. Java 21 comes from Homebrew
+(`brew install openjdk@21`), and PySpark 4.3 is a normal dependency in `pyproject.toml`.
+
+- **Why not a Docker container:** the unit tests need a JVM next to pytest anyway, and
+  Docker Desktop on a Mac caps memory and reads mounted files more slowly. Docker comes in
+  Phase 5, when the Airflow image will need Java.
+- **Why Java 21:** Spark 4.3 supports 17, 21 and 25; 21 has a longer support window than 17,
+  and Spark marks early Java 25 builds as deprecated.
+- Settings that matter, each explained in [spark/session.py](spark/session.py): the session
+  time zone is UTC (otherwise `to_date()` would use the laptop's zone), Parquet timestamps
+  are written as `TIMESTAMP_MICROS` (not the legacy INT96), overwriting a partitioned folder
+  replaces only the partitions written ("dynamic" mode), and shuffle partitions are sized
+  for 10 cores instead of the cluster default of 200.
+
+### Sessions are per device
+
+- A session is one device's events with **no gap longer than 30 minutes**. A gap of exactly
+  30:00 continues the session; 30:00.001 starts a new one.
+- **Per device, not per person:** a session is continuous activity in one browser or app,
+  so someone on a phone and a laptop at once has two sessions. Before a login, the device is
+  the only identity there is.
+- **Method ("gaps and islands"):** per device, in time order, compare each event with the
+  previous one (`LAG`); a gap over 30 minutes marks a session start; the session an event
+  belongs to started at the latest start so far (a running `MAX`). Ties are broken by
+  `event_id`, so every run gives the same sessions. Gaps are measured between UTC instants,
+  so the night Brazil's clocks jumped forward doesn't create a fake hour-long gap.
+- Duplicate `event_id`s are dropped first: trackers can deliver the same event twice.
+- `session_id` is a hash of (device, session start), so the same session gets the same ID on
+  every run and for any window size.
+- A login doesn't start a new session; it labels it.
+
+### How logins link sessions to customers
+
+Two levels, kept apart because the first never changes and the second can:
+
+1. **Within a session (never changes):** a session that contains a login belongs to that
+   `user_hash`, including the anonymous events before the login (`SESSION_USER_HASH`).
+2. **Across a device (can change):** if a device has only ever logged in as one person, all
+   its sessions are theirs: the anonymous ones before the first login (backward) and later
+   ones without a new login (forward).
+
+The edge rules never guess between two people: a device that logged in as two or more users
+keeps only the sessions with their own login; a session with logins by two users stays
+unattributed; devices that never log in stay anonymous.
+
+Spark links devices to login hashes *inside* the usage source. Linking those hashes to
+emails and `customer_unique_id` *across* sources is dbt's job in Phase 4. Usage arrives in
+dbt keyed by the same `sha256(email)` as marketing.
+
+### Which day a session counts toward
+
+**The whole session counts toward the São Paulo day it starts on, and is never split.**
+
+- Splitting at midnight would count one visit as two (Universal Analytics did that; GA4
+  stopped). Because a session's events, duration and purchases all go with it, the daily
+  table always adds up to the sessions table.
+- **São Paulo, not UTC:** it's the business's clock and the clock of Olist order dates, so
+  "sessions on the day of the order" line up on one date dimension. UTC midnight is 21:00 in
+  São Paulo, in the evening peak: on this data, 17,320 sessions (0.51%) would cross UTC
+  midnight, against 7,393 (0.22%) that cross São Paulo midnight.
+- The sessions table keeps exact UTC timestamps, so dbt can regroup sessions by any day. The
+  daily table is the only place where the choice can't be undone.
+- In São Paulo days, the history is `[2016-08-31, 2018-11-01)`. The first day holds only 3
+  hours (it has no sessions), and the last ends at 21:00 local.
+
+### Incremental runs and the window edge
+
+Windows are São Paulo days `[start, end)`, run as day, month or "all" chunks like Phase 2. A
+run outputs exactly the sessions that **start** in its window
+([spark/read_plan.py](spark/read_plan.py)).
+
+- It reads UTC partitions `start` through `end`, inclusive: the window itself (local
+  midnight is 02:00 or 03:00 UTC), at least 2 hours before it, and about 21 hours after it.
+- **Before:** to tell whether the first event after midnight continues a session from the
+  previous evening. If it does, that session belongs to the previous window and is dropped
+  here. Thirty minutes of look-back already gives an exact answer.
+- **After:** to finish sessions that start before midnight and run past it.
+- **Guard:** if a kept session is still active within 30 minutes of the end of the data read,
+  the run fails instead of writing a cut-off session. That would take a session of 21+ hours
+  (a bot or a bug); the longest session in this data is 87.7 minutes. The end of the history
+  is exempt, because the generator itself cut those sessions off.
+- Re-running a window replaces exactly its days, locally (dynamic partition overwrite) and in
+  Snowflake (window delete + insert). A processed day with no sessions keeps an empty folder,
+  so it still counts as processed.
+- **In the daily DAG (Phase 5)**, day D needs UTC partition D+1, so it runs one day late.
+- **The customer-daily table is rebuilt in full every run**, because a login today can
+  reassign a device's anonymous sessions from weeks ago. Its input is the 3.4M sessions, not
+  the 20M events. The rebuild refuses to run if the local session history has gaps, so a
+  partial local copy can never replace the full table in Snowflake.
+
+### Daily features
+
+One row per São Paulo day per `user_hash`. Only counts that can be added up, so any period
+(week, month, lifetime) is a `SUM`. Rolling features such as "sessions in the last 30 days"
+depend on a reference date, so dbt computes them in the mart.
+
+| Group | Columns | Why |
+|---|---|---|
+| Engagement | `sessions`, `active_seconds`, `events`, `devices`¹ | Most customers buy only once, so visits are the main sign that a one-time buyer is still around (churn risk) |
+| Funnel | `product_views`, `searches`, `add_to_carts`, `checkouts_started`, `purchases`, `cart_abandon_sessions` | Purchase intent and conversion per customer; abandoned carts are a standard win-back segment |
+| Acquisition | `email_sessions`, `paid_sessions` | Marketing engagement per customer, next to the marketing exports |
+| Identity | `sessions_logged_in`, `sessions_stitched` | Shows how much activity is known from a login and how much is inferred from the device |
+
+¹ Distinct devices: exact for each day, but not additive across days.
+
+### Snowflake tables
+
+Both are in `RAW`: dbt sees them as sources built outside dbt, like the other raw tables, and
+the loader role could already create tables there. Their DDL is in
+[raw_tables.sql](ingestion/sql/raw_tables.sql), and Spark's output schema is *derived* from
+it ([spark/schemas.py](spark/schemas.py)), so the files can't drift from the contract.
+
+| Table | Grain | Load |
+|---|---|---|
+| `USAGE_SESSIONS` | one row per session | window delete + insert on `ACTIVITY_DATE` (`_WINDOW_KEY`) |
+| `USAGE_CUSTOMER_DAILY` | one row per (`ACTIVITY_DATE`, `USER_HASH`) | full reload |
+
+Both go through Phase 2's `RawLoader.run` unchanged
+([ingestion/usage_features.py](ingestion/usage_features.py)). Each file's columns are checked
+against the DDL before upload, and row counts come from the Parquet footers. No clustering
+keys: loading window by window already stores sessions in date order.
+
+### Traps handled
+
+- **`partitionBy` removes the partition column from the files.** `COPY INTO` reads file
+  contents, so the folders are partitioned on a copy of the date (`dt`) and `ACTIVITY_DATE`
+  stays inside the files.
+- **`collect()` converts timestamps to the laptop's time zone.** Tests and error messages
+  format timestamps inside Spark (session zone UTC) instead.
+- **Local midnight didn't exist** on the days Brazil's daylight saving began (clocks jumped
+  from 00:00 to 01:00). Python's `zoneinfo` then uses the offset before the jump, which
+  gives the day's real first instant; a unit test covers both DST switches.
+- **Schema inference fails on a folder of empty days**, so Spark reads its own output back
+  with the schema derived from the DDL.
+
+### Verification
+
+`make check-usage` ([scripts/check_usage.py](scripts/check_usage.py)) runs on the full data.
+Latest run: **all 11 checks passed.**
+
+| Check | Result |
+|---|---|
+| Every raw event is in exactly one session | `SUM(event_count)` 19,988,753 = distinct raw events 19,988,753 |
+| Each real order is in exactly one session | 99,441 order IDs in sessions = 99,441 Olist orders |
+| Every login is in a session | 189,908 = 189,908 raw login events |
+| Month windows = all history in one window | 0 rows differ, either way |
+| Every attributed session belongs to the device's true owner (ground truth: `identity/devices.csv`) | 830,336 of 830,336 (189,085 by their own login, 641,251 through the device) |
+| Every device owner found is the true owner | 110,028 of 110,028 devices |
+| Daily table adds up to the attributed sessions | sessions 830,336, events 5,116,277, purchases 99,441 |
+| One row per day and customer; every `user_hash` is a customer | 769,409 rows, 96,096 customers, 0 unknown hashes |
+| Inferred vs planned sessions is explained by long gaps | 3,365,309 − 3,290,754 planned = +74,555; 85,550 gaps of 30–40 minutes |
+
+What the last line means: the generator makes about 1% of within-session gaps 20–40
+minutes long, and the ones over 30 minutes split a planned session (85,550 such gaps).
+Two planned sessions on one device less than 30 minutes apart merge into one, which
+accounts for the remaining difference (about 11,000). 90.5% of sessions on customer
+devices are linked to a customer; the rest are on devices that never logged in.
+
+`make check-usage-snowflake` then loads the Spark output into Snowflake in month windows,
+counts, loads it again as one window, counts again, and compares both with totals read
+from the local Parquet files. Latest run: **all 5 checks passed.**
+
+| Table | After month windows | After one window | Local Parquet |
+|---|---|---|---|
+| `USAGE_SESSIONS` (rows / events / purchases) | 3,365,309 / 19,988,753 / 99,441 | identical | identical |
+| `USAGE_CUSTOMER_DAILY` (rows / events / purchases) | 769,409 / 5,116,277 / 99,441 | identical | identical |
+
+All 30 loads are `succeeded` in `RAW.LOAD_LOG`.
+
+Tests: 51 new unit tests (201 in total) need neither Snowflake nor Docker. The done-when
+fixture ([tests/spark/fixture_events.py](tests/spark/fixture_events.py)) has one hand-made
+device per edge case: gaps of exactly 30:00 and 30:00.001, sessions crossing São Paulo
+midnight and UTC midnight, a login mid-session, backward and forward linking, a shared
+device, two people in one session, duplicates and out-of-order lines, one person on two
+devices at once, the night daylight saving began, a session at the window edge, a "bot"
+that trips the guard, and day windows giving the same rows as one window. Breaking the
+30-minute rule on purpose (`>` to `>=`) makes the boundary tests fail. Plus 1 Snowflake
+integration test that loads one day twice and checks that timestamps, the order-ID array,
+dates, booleans and decimals arrive unchanged.
+
+### Performance and cost
+
+- Spark: the full run (27 month windows plus the daily rebuild) took **86 seconds** on a
+  10-core laptop, JVM start-up included, with the JVM peaking at 3.3 GB of memory. Output:
+  340 MB of session Parquet and 36 MB of daily Parquet. The local checks take about 3.5
+  minutes, because they re-read and re-sessionize all 20M events.
+- Snowflake: the two verification runs made 30 loads in 508 seconds. A month of sessions
+  took about 10 seconds to load (median); all sessions as one window (791 files, 340 MB)
+  took 146 seconds; a full reload of the daily table took about 18 seconds (median).
+- Measured: all Phase 3 work on Snowflake (the one-day integration test, run twice, and the
+  full verification, which loads everything twice) used **0.279 credits** on `C360_WH`, per
+  `WAREHOUSE_METERING_HISTORY` read shortly after the run.
+- Cost guards are unchanged from Phase 2 (10-credit monthly monitor, X-Small warehouse,
+  60-second auto-suspend, 10-minute statement timeout).
+
+### How to run
+
+```bash
+brew install openjdk@21      # once; spark/session.py finds it, or set JAVA_HOME
+make spark-usage             # 20M events -> data/spark/ (month windows, then the daily rebuild)
+make check-usage             # local checks on the full data
+make load-usage              # Parquet -> RAW.USAGE_SESSIONS + RAW.USAGE_CUSTOMER_DAILY
+make check-usage-snowflake   # local checks, then load twice and compare with the local files
+```
+
+One window: `make spark-usage START=2017-11-01 END=2017-12-01 CHUNK=day`, then
+`make load-usage START=2017-11-01 END=2017-12-01`. Dates are São Paulo days. Run
+`make snowflake-init` once first to create the two tables.
+
+### Known limitations
+
+- **Backward linking uses logins that happen later.** That's right for describing customers,
+  but a model trained to predict the future from these features would see the future; it
+  would need features computed as of each date.
+- **Generated devices are never shared**, so linking is 100% correct here by construction.
+  On real data the shared-device rules would leave some sessions unattributed.
+- **No maximum session length.** The guard fails the run on a session of 21+ hours instead
+  of cutting it; a production pipeline would also cap sessions (bots).
+- **The daily table is rebuilt and reloaded in full** every run. Cheap at 769,409 rows; at
+  larger scale, recompute only the days of devices whose owner changed.
+- **The local `data/spark/` folder is state:** the daily rebuild reads every session from it.
+  In Phase 5 it has to live on a persistent volume.
+- Raw files are partitioned by event time, so late-arriving events aren't modeled. Real
+  trackers deliver late; the job would then reprocess recent windows.
+
 ## Repo layout
 
 ```
@@ -461,9 +716,11 @@ sources/helpdesk_api FastAPI app, keyset pagination, Dockerfile
 sources/salesforce/  seed_contacts.py: upsert the generated contacts into the org
 ingestion/           snowflake_io.py (the load pattern), one module per source, cli.py
 ingestion/sql/       setup_snowflake.sql (account setup), raw_tables.sql (the raw contract)
+spark/               session.py (Spark settings), read_plan.py (windows), sessionize.py,
+                     stitch.py (identity + daily features), schemas.py, job.py (CLI)
 scripts/             validate_sources.py, check_determinism.py, snowflake_keygen.py,
-                     check_ingestion.py
-tests/               unit tests + fixtures/olist (hand-made edge cases), Postgres and
-                     Snowflake integration tests
-data/                (gitignored) olist/ inputs, generated/, landing/
+                     check_ingestion.py, check_usage.py
+tests/               unit tests + fixtures/olist and spark/fixture_events.py (hand-made
+                     edge cases), Postgres and Snowflake integration tests
+data/                (gitignored) olist/ inputs, generated/, landing/, spark/ (Phase 3 output)
 ```
