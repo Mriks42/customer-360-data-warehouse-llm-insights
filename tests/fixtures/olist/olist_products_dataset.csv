@@ -1,0 +1,5 @@
+product_id,product_category_name,product_name_lenght,product_description_lenght,product_photos_qty,product_weight_g,product_length_cm,product_height_cm,product_width_cm
+prod_beauty000000000000000000000,beleza_saude,40,287,1,225,16,10,14
+prod_gamer0000000000000000000000,pc_gamer,55,900,3,2500,50,20,40
+prod_computer0000000000000000000,informatica_acessorios,48,400,2,300,20,5,15
+prod_nocat0000000000000000000000,,,,,500,20,10,10

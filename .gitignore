@@ -1,0 +1,20 @@
+# Data: Olist CSVs and everything generated. Never committed.
+data/
+
+# Secrets
+.env
+secrets/
+*service-account*.json
+*-key.json
+*.p8
+*.pem
+
+# Python / tooling
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+
+# OS
+.DS_Store

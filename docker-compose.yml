@@ -1,0 +1,42 @@
+# Local source systems. Variables come from .env (docker compose reads it automatically).
+# Airflow joins this file in Phase 5.
+name: c360
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:?set POSTGRES_DB in .env}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  helpdesk-api:
+    build:
+      context: .
+      dockerfile: sources/helpdesk_api/Dockerfile
+    environment:
+      HELPDESK_API_TOKEN: ${HELPDESK_API_TOKEN:?set HELPDESK_API_TOKEN in .env}
+      HELPDESK_RATE_LIMIT_PER_MIN: ${HELPDESK_RATE_LIMIT_PER_MIN:-0}
+      HELPDESK_TICKETS_PATH: /data/tickets.jsonl
+    volumes:
+      # Read-only: the API serves what the ticket generator wrote; it never modifies it.
+      - ./data/generated/helpdesk:/data:ro
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+volumes:
+  pgdata:
