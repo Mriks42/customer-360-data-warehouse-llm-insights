@@ -1,0 +1,56 @@
+unit_tests:
+  - name: lifecycle_stage_uses_engagement_not_only_purchases
+    description: >
+      One customer per stage, as of 2018-10-18. One-time buyers whose order is old but who
+      still visit or click are 'engaged', not churned; orders after the as-of date are
+      ignored, and a person whose first order is after it is not in the mart.
+    model: mart_customer_360
+    overrides:
+      vars:
+        as_of_date: "2018-10-18"
+    given:
+      - input: ref('stg_postgres__orders')
+        rows: []
+      - input: ref('dim_customers')
+        rows:
+          - {customer_key: k_new}
+          - {customer_key: k_repeat}
+          - {customer_key: k_visitor}
+          - {customer_key: k_clicker}
+          - {customer_key: k_risk}
+          - {customer_key: k_churned}
+          - {customer_key: k_future}
+      - input: ref('fct_orders')
+        rows:
+          - {customer_key: k_new, purchase_date: 2018-09-01, is_revenue_order: true, payment_total_brl: 50.00}
+          - {customer_key: k_repeat, purchase_date: 2018-01-10, is_revenue_order: true, payment_total_brl: 20.00}
+          - {customer_key: k_repeat, purchase_date: 2018-06-01, is_revenue_order: true, payment_total_brl: 30.00}
+          - {customer_key: k_repeat, purchase_date: 2018-10-20, is_revenue_order: true, payment_total_brl: 99.00}  # after as-of: ignored
+          - {customer_key: k_visitor, purchase_date: 2017-12-01, is_revenue_order: true, payment_total_brl: 10.00}
+          - {customer_key: k_clicker, purchase_date: 2017-11-01, is_revenue_order: true, payment_total_brl: 10.00}
+          - {customer_key: k_risk, purchase_date: 2018-03-01, is_revenue_order: true, payment_total_brl: 10.00}
+          - {customer_key: k_churned, purchase_date: 2017-06-01, is_revenue_order: false, payment_total_brl: 10.00}
+          - {customer_key: k_future, purchase_date: 2018-11-05, is_revenue_order: true, payment_total_brl: 10.00}
+      - input: ref('fct_order_items')
+        rows: []
+      - input: ref('dim_products')
+        rows: []
+      - input: ref('fct_tickets')
+        rows: []
+      - input: ref('fct_usage_daily')
+        rows:
+          - {customer_key: k_visitor, activity_date: 2018-09-15, sessions: 2}
+          - {customer_key: k_risk, activity_date: 2018-05-01, sessions: 1}
+      - input: ref('fct_marketing_touches')
+        rows:
+          - {customer_key: k_clicker, event_type: send, event_date: 2018-09-30, campaign_id: c1}
+          - {customer_key: k_clicker, event_type: click, event_date: 2018-10-01, campaign_id: c1}
+          - {customer_key: k_churned, event_type: send, event_date: 2018-10-02, campaign_id: c2}
+    expect:
+      rows:
+        - {customer_key: k_new, order_count: 1, lifecycle_stage: new, lifetime_revenue_brl: 50.00}
+        - {customer_key: k_repeat, order_count: 2, lifecycle_stage: active_repeat, lifetime_revenue_brl: 50.00}
+        - {customer_key: k_visitor, order_count: 1, lifecycle_stage: engaged, lifetime_revenue_brl: 10.00}
+        - {customer_key: k_clicker, order_count: 1, lifecycle_stage: engaged, lifetime_revenue_brl: 10.00}
+        - {customer_key: k_risk, order_count: 1, lifecycle_stage: at_risk, lifetime_revenue_brl: 10.00}
+        - {customer_key: k_churned, order_count: 1, lifecycle_stage: churned, lifetime_revenue_brl: 0.00}

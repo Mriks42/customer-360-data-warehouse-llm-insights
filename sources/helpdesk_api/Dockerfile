@@ -5,9 +5,10 @@ FROM ghcr.io/astral-sh/uv:python3.11-bookworm-slim
 WORKDIR /app
 ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy PATH="/app/.venv/bin:$PATH"
 
-# Dependencies first (cached layer), installed exactly as pinned in uv.lock.
+# Dependencies first (cached layer), installed exactly as pinned in uv.lock. Only the API's
+# own group (fastapi, uvicorn): the image doesn't need Spark, dbt or the Snowflake connector.
 COPY pyproject.toml uv.lock .python-version ./
-RUN uv sync --frozen --no-dev --no-install-project
+RUN uv sync --frozen --no-install-project --only-group helpdesk-api
 
 COPY sources/__init__.py sources/__init__.py
 COPY sources/helpdesk_api sources/helpdesk_api

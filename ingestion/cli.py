@@ -5,6 +5,8 @@
     python -m ingestion.cli load --source all           # everything, full simulated history
     python -m ingestion.cli load --source helpdesk --start 2017-11-01 --end 2017-12-01 --chunk day
     python -m ingestion.cli load --source usage_features   # Spark output (Phase 3)
+    python -m ingestion.cli init --target duckdb --recreate   # local copy of RAW for dbt (Phase 4)
+    python -m ingestion.cli load --target duckdb --source all --chunk all
 
 Incremental sources are loaded window by window (`--chunk`: day, month or all); full-reload
 sources (Postgres reference tables, Salesforce) load once per run regardless of the window.
@@ -12,6 +14,10 @@ sources (Postgres reference tables, Salesforce) load once per run regardless of 
 `usage_features` is Spark's output, not a source system: it's loaded after the Spark job, so
 `--source all` leaves it out. Its windows are São Paulo days, and its default window is the
 history in São Paulo days, which starts the evening before the UTC history does.
+
+`--target duckdb` runs the same extractors into a local DuckDB file (ingestion/duckdb_io.py)
+instead of Snowflake, so dbt can develop and test on the same raw tables for free. Raw usage
+logs are skipped there: they're files, and dbt reads Spark's output instead.
 """
 
 from __future__ import annotations
@@ -19,16 +25,26 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from functools import partial
 from pathlib import Path
 from typing import Any
 
 from generators.config import default_paths
-from ingestion import fx, helpdesk, marketing, postgres, salesforce, usage_features, usage_logs
+from ingestion import (
+    duckdb_io,
+    fx,
+    helpdesk,
+    marketing,
+    postgres,
+    salesforce,
+    usage_features,
+    usage_logs,
+)
 from ingestion.config import HelpdeskSettings, SalesforceSettings, SnowflakeSettings
 from ingestion.ddl import DDL_PATH
 from ingestion.snowflake_io import (
+    Loader,
     LoadResult,
     RawLoader,
     TableLoad,
@@ -43,6 +59,8 @@ from spark.read_plan import simulated_history as usage_history
 log = logging.getLogger("ingestion")
 SOURCES = ("postgres", "helpdesk", "marketing", "usage_logs", "fx", "salesforce")
 DERIVED = ("usage_features",)  # built by the Spark job from usage_logs; not part of "all"
+TARGETS = ("snowflake", "duckdb")
+FILE_ONLY = ("usage_logs",)  # stage files, never a table: nothing to load into DuckDB
 
 
 def _marketing_extract(
@@ -51,7 +69,7 @@ def _marketing_extract(
     return marketing.extract(marketing_dir, table, window)
 
 
-def load_postgres(loader: RawLoader, window: Window, chunk: Chunk) -> list[LoadResult]:
+def load_postgres(loader: Loader, window: Window, chunk: Chunk) -> list[LoadResult]:
     from sources.postgres.load_olist import connect as pg_connect
 
     results = []
@@ -67,7 +85,7 @@ def load_postgres(loader: RawLoader, window: Window, chunk: Chunk) -> list[LoadR
     return results
 
 
-def load_helpdesk(loader: RawLoader, window: Window, chunk: Chunk) -> list[LoadResult]:
+def load_helpdesk(loader: Loader, window: Window, chunk: Chunk) -> list[LoadResult]:
     s = HelpdeskSettings.from_env()
     client = helpdesk.HelpdeskClient.from_settings(s.url, s.token)
     return [
@@ -78,7 +96,7 @@ def load_helpdesk(loader: RawLoader, window: Window, chunk: Chunk) -> list[LoadR
     ]
 
 
-def load_marketing(loader: RawLoader, window: Window, chunk: Chunk) -> list[LoadResult]:
+def load_marketing(loader: Loader, window: Window, chunk: Chunk) -> list[LoadResult]:
     root = default_paths().marketing
     return [
         loader.run(
@@ -91,6 +109,7 @@ def load_marketing(loader: RawLoader, window: Window, chunk: Chunk) -> list[Load
 
 
 def load_usage_logs(loader: RawLoader, window: Window, chunk: Chunk) -> list[LoadResult]:
+    """Snowflake only: raw usage logs are stage files, never a table."""
     root = default_paths().usage_logs
     results = []
     for w in window.chunks(chunk):
@@ -100,7 +119,7 @@ def load_usage_logs(loader: RawLoader, window: Window, chunk: Chunk) -> list[Loa
     return results
 
 
-def load_fx(loader: RawLoader, window: Window, chunk: Chunk) -> list[LoadResult]:
+def load_fx(loader: Loader, window: Window, chunk: Chunk) -> list[LoadResult]:
     getter = fx.default_getter()
     return [
         loader.run(TableLoad(fx.SOURCE, fx.RAW_TABLE, w), partial(fx.extract, getter, w))
@@ -108,17 +127,17 @@ def load_fx(loader: RawLoader, window: Window, chunk: Chunk) -> list[LoadResult]
     ]
 
 
-def load_salesforce(loader: RawLoader, window: Window, chunk: Chunk) -> list[LoadResult]:
+def load_salesforce(loader: Loader, window: Window, chunk: Chunk) -> list[LoadResult]:
     sf = salesforce.connect(SalesforceSettings.from_env())
     job = TableLoad(salesforce.SOURCE, salesforce.RAW_TABLE, None)
     return [loader.run(job, partial(salesforce.extract, sf))]
 
 
-def load_usage_features(loader: RawLoader, window: Window, chunk: Chunk) -> list[LoadResult]:
+def load_usage_features(loader: Loader, window: Window, chunk: Chunk) -> list[LoadResult]:
     return usage_features.load(loader, default_spark_paths(), window, chunk)
 
 
-LOADERS: dict[str, Callable[[RawLoader, Window, Chunk], list[LoadResult]]] = {
+LOADERS: dict[str, Callable[[Loader, Window, Chunk], list[LoadResult]]] = {
     "postgres": load_postgres,
     "helpdesk": load_helpdesk,
     "marketing": load_marketing,
@@ -135,7 +154,7 @@ def default_window(source: str) -> Window:
     return usage_history().local_days() if source in DERIVED else simulated_history()
 
 
-def load_source(loader: RawLoader, source: str, window: Window, chunk: Chunk) -> list[LoadResult]:
+def load_source(loader: Loader, source: str, window: Window, chunk: Chunk) -> list[LoadResult]:
     return LOADERS[source](loader, window, chunk)
 
 
@@ -168,10 +187,14 @@ def main(argv: list[str] | None = None) -> int:
     p_load.add_argument("--start", type=parse_date, help="default: start of the history")
     p_load.add_argument("--end", type=parse_date, help="exclusive; default: end of the history")
     p_load.add_argument("--chunk", choices=["day", "month", "all"], default="month")
+    for p in (p_init, p_load):
+        p.add_argument("--target", choices=TARGETS, default="snowflake")
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
     quiet_library_logs()
+    if getattr(args, "target", "snowflake") == "duckdb":
+        return _main_duckdb(args)
     with connect(SnowflakeSettings.from_env()) as conn:
         if args.cmd == "whoami":
             account, user, role, wh, db, schema = whoami(conn)
@@ -182,19 +205,42 @@ def main(argv: list[str] | None = None) -> int:
             init_raw(conn, args.recreate)
             print(f"Applied {DDL_PATH.name} (recreate={args.recreate})")
             return 0
-
-        loader = RawLoader(conn)
         sources = SOURCES if args.source == "all" else (args.source,)
-        results: list[LoadResult] = []
-        for source in sources:
-            default = default_window(source)
-            window = Window(args.start or default.start, args.end or default.end)
-            log.info("=== %s %s", source, window)
-            results += load_source(loader, source, window, args.chunk)
-        rows = sum(r.rows_loaded for r in results)
-        files = sum(r.files for r in results)
-        print(f"Done: {len(results)} loads, {rows:,} rows, {files:,} files uploaded.")
+        _load_all(RawLoader(conn), sources, args)
     return 0
+
+
+def _main_duckdb(args: argparse.Namespace) -> int:
+    path = duckdb_io.default_path()
+    conn = duckdb_io.connect(path)
+    try:
+        loader = duckdb_io.DuckDBRawLoader(conn)
+        if args.cmd == "init":
+            loader.init(args.recreate)
+            print(f"Created the raw tables in {path} (recreate={args.recreate})")
+            return 0
+        if args.source in FILE_ONLY:
+            print(f"{args.source} are files, not a table: nothing to load into DuckDB.")
+            return 1
+        sources = (
+            [s for s in SOURCES if s not in FILE_ONLY] if args.source == "all" else [args.source]
+        )
+        _load_all(loader, sources, args)
+    finally:
+        conn.close()
+    return 0
+
+
+def _load_all(loader: Loader, sources: Sequence[str], args: argparse.Namespace) -> None:
+    results: list[LoadResult] = []
+    for source in sources:
+        default = default_window(source)
+        window = Window(args.start or default.start, args.end or default.end)
+        log.info("=== %s %s", source, window)
+        results += load_source(loader, source, window, args.chunk)
+    rows = sum(r.rows_loaded for r in results)
+    files = sum(r.files for r in results)
+    print(f"Done: {len(results)} loads, {rows:,} rows, {files:,} files read.")
 
 
 if __name__ == "__main__":

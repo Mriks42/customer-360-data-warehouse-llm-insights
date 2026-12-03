@@ -18,3 +18,11 @@ __pycache__/
 
 # OS
 .DS_Store
+
+# dbt
+dbt/target/
+dbt/dbt_packages/
+dbt/logs/
+logs/
+# per-machine anonymous id that dbt creates
+dbt/.user.yml

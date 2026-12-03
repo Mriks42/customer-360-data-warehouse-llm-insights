@@ -1,0 +1,30 @@
+models:
+  - name: mart_customer_360
+    description: >
+      One row per customer: identity, profile, CRM, orders, reviews, support, usage, email
+      engagement and lifecycle stage, as of a fixed date (var as_of_date; default the day
+      after the last order). Columns from generated sources (CRM, tickets, usage, email)
+      describe the generator's rules, not real behavior.
+    columns:
+      - name: customer_key
+        data_tests:
+          - unique
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_customers')
+                field: customer_key
+      - name: order_count
+        data_tests:
+          - not_null
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 1
+      - name: lifecycle_stage
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [new, active_repeat, engaged, at_risk, churned]
+      - name: as_of_date
+        data_tests: [not_null]

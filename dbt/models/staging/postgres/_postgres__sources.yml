@@ -1,0 +1,34 @@
+sources:
+  - name: postgres
+    description: >
+      The online store's operational database (Olist, real data), landed in RAW by the
+      Phase 2 loader. Timestamps are São Paulo wall-clock time with no offset, as Olist
+      stores them. customer_accounts is generated (synthetic email and name per person).
+    schema: raw
+    config:
+      loaded_at_field: _loaded_at
+      # Freshness means "the pipeline loaded recently", not "the business is live": the
+      # data itself is historical and ends in 2018. Phase 5 runs the loads daily.
+      freshness:
+        warn_after: {count: 26, period: hour}
+        error_after: {count: 50, period: hour}
+    tables:
+      - name: postgres_orders
+        description: One row per order version. Incremental by updated_at (_window_key).
+      - name: postgres_order_items
+        description: Items of each order version; window key = the order's updated_at.
+      - name: postgres_order_payments
+        description: Payment rows of each order version; window key = the order's updated_at.
+      - name: postgres_order_reviews
+        description: Reviews; window key = review_answer_timestamp.
+      - name: postgres_customers
+        description: >
+          The customer as of one order: customer_id is minted per order (Olist trap).
+          customer_unique_id is the person.
+      - name: postgres_customer_accounts
+        description: GENERATED. One row per person (customer_unique_id) with a synthetic email.
+      - name: postgres_products
+      - name: postgres_sellers
+      - name: postgres_product_category_name_translation
+      - name: postgres_geolocation
+        description: Many rows per zip prefix (Olist trap); deduplicated in intermediate.

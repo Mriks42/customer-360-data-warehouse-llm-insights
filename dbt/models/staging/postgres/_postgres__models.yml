@@ -1,0 +1,136 @@
+models:
+  - name: stg_postgres__orders
+    description: >
+      One row per order (latest version in RAW). Timestamps converted from São Paulo
+      wall-clock time to naive UTC; *_date columns are São Paulo calendar days.
+    columns:
+      - name: order_id
+        data_tests: [unique, not_null]
+      - name: customer_id
+        description: Per-order customer record (unique per order in Olist), not the person.
+        data_tests: [unique, not_null]
+      - name: order_status
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [created, approved, invoiced, processing, shipped, delivered,
+                         canceled, unavailable]
+      - name: purchased_at
+        data_tests: [not_null]
+      - name: purchase_date
+        data_tests: [not_null]
+      - name: estimated_delivery_date
+        data_tests: [not_null]
+
+  - name: stg_postgres__order_items
+    description: One row per order line, from the latest version of each order.
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [order_id, order_item_id]
+    columns:
+      - name: order_id
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_postgres__orders')
+                field: order_id
+      - name: product_id
+        data_tests: [not_null]
+      - name: seller_id
+        data_tests: [not_null]
+      - name: price_brl
+        data_tests:
+          - not_null
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 0
+                inclusive: false
+
+  - name: stg_postgres__order_payments
+    description: One row per payment part (an order can be paid with a voucher plus a card).
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [order_id, payment_sequential]
+    columns:
+      - name: order_id
+        data_tests: [not_null]
+      - name: payment_type
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [credit_card, boleto, voucher, debit_card, not_defined]
+      - name: payment_value_brl
+        data_tests:
+          - not_null
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 0
+
+  - name: stg_postgres__order_reviews
+    description: >
+      One row per (review_id, order_id). review_id alone is not unique (one review can
+      cover several orders), and an order can have several reviews.
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [review_id, order_id]
+    columns:
+      - name: review_score
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [1, 2, 3, 4, 5]
+                quote: false
+      - name: answered_at
+        data_tests: [not_null]
+
+  - name: stg_postgres__customers
+    description: One row per customer_id (one per order). customer_unique_id is the person.
+    columns:
+      - name: customer_id
+        data_tests: [unique, not_null]
+      - name: customer_unique_id
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_postgres__customer_accounts')
+                field: customer_unique_id
+
+  - name: stg_postgres__customer_accounts
+    description: GENERATED. One row per person; the identity spine (system of record for email).
+    columns:
+      - name: customer_unique_id
+        data_tests: [unique, not_null]
+      - name: email
+        description: Normalized (trimmed, lowercase).
+        data_tests: [unique, not_null]
+      - name: email_sha256
+        description: sha256 of the normalized email, the key the usage and marketing sources use.
+        data_tests: [unique, not_null]
+
+  - name: stg_postgres__products
+    columns:
+      - name: product_id
+        data_tests: [unique, not_null]
+
+  - name: stg_postgres__product_category_translation
+    columns:
+      - name: category_name_pt
+        data_tests: [unique, not_null]
+
+  - name: stg_postgres__sellers
+    columns:
+      - name: seller_id
+        data_tests: [unique, not_null]
+
+  - name: stg_postgres__geolocation
+    columns:
+      - name: geolocation_id
+        data_tests: [unique, not_null]

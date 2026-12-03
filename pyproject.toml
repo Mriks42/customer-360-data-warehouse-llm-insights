@@ -15,6 +15,10 @@ dependencies = [
     "cryptography>=43",
     "httpx>=0.27",
     "pyspark>=4.3,<4.4",       # Phase 3 usage-log sessionization (local mode; needs Java 21)
+    "dbt-core>=1.12,<1.13",
+    "dbt-snowflake>=1.12,<1.13",
+    "dbt-duckdb>=1.11,<1.12",
+    "duckdb>=2.0",
 ]
 
 [dependency-groups]
@@ -22,6 +26,12 @@ dev = [
     "pytest>=8",
     # required by FastAPI's TestClient
     "ruff>=0.6",
+]
+# What the helpdesk API container installs (sources/helpdesk_api/Dockerfile): only its own
+# packages, not Spark, dbt or the Snowflake connector. Versions come from the same uv.lock.
+helpdesk-api = [
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
 ]
 
 [tool.uv]
@@ -31,10 +41,11 @@ package = false
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
-addopts = "--import-mode=importlib -m 'not integration and not snowflake'"
+addopts = "--import-mode=importlib -m 'not integration and not snowflake and not dbt'"
 markers = [
     "integration: needs running Docker services (run with: make test-integration)",
     "snowflake: needs a Snowflake account configured in .env (run with: make test-snowflake)",
+    "dbt: runs dbt on a throwaway DuckDB file (run with: make test-dbt)",
 ]
 
 [tool.ruff]

@@ -1,0 +1,44 @@
+models:
+  - name: stg_usage__sessions
+    columns:
+      - name: session_id
+        data_tests: [unique, not_null]
+      - name: activity_date
+        data_tests: [not_null]
+      - name: platform
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [web, android, ios]
+      - name: session_start_at
+        data_tests: [not_null]
+
+  - name: stg_usage__session_orders
+    columns:
+      - name: order_id
+        description: Each order is purchased in exactly one session (checked in Phase 3).
+        data_tests:
+          - unique
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_postgres__orders')
+                field: order_id
+      - name: session_id
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_usage__sessions')
+                field: session_id
+
+  - name: stg_usage__customer_daily
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [activity_date, user_hash]
+    columns:
+      - name: user_hash
+        data_tests: [not_null]
+      - name: activity_date
+        data_tests: [not_null]

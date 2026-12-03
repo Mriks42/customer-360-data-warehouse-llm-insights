@@ -1,0 +1,14 @@
+sources:
+  - name: helpdesk
+    description: >
+      GENERATED support tickets served by the mock helpdesk API (Phase 1), landed as the
+      original JSON (VARIANT) with the few keys the loader filters on.
+    schema: raw
+    config:
+      loaded_at_field: _loaded_at
+      freshness:
+        warn_after: {count: 26, period: hour}
+        error_after: {count: 50, period: hour}
+    tables:
+      - name: helpdesk_tickets
+        description: One row per ticket version. Incremental by updated_at (_window_key, naive UTC).

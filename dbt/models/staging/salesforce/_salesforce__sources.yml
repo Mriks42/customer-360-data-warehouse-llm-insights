@@ -1,0 +1,21 @@
+sources:
+  - name: salesforce
+    description: >
+      CRM Contacts for the top 1,000 customers by spend (GENERATED from real spend, stored in
+      a Salesforce Developer Edition org), landed as the API's JSON. Full reload each run.
+    schema: raw
+    config:
+      loaded_at_field: _loaded_at
+      freshness:
+        warn_after: {count: 26, period: hour}
+        error_after: {count: 50, period: hour}
+    tables:
+      - name: salesforce_contacts
+        description: >
+          One row per Contact (full reload). The SCD Type 2 snapshot reads this table
+          directly, so its key must be unique here.
+        columns:
+          - name: id
+            data_tests: [unique, not_null]
+          - name: system_modstamp
+            data_tests: [not_null]

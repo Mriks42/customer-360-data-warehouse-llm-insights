@@ -36,6 +36,25 @@ def test_env_update_keeps_other_lines_and_fills_or_appends(tmp_path):
     assert (env.stat().st_mode & 0o777) == 0o600
 
 
+def test_dbt_user_gets_its_own_key_file_and_env_names(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(snowflake_keygen, "KEY_DIR", tmp_path / "keys")
+    env = tmp_path / ".env"
+    env.write_text("SNOWFLAKE_PRIVATE_KEY_PATH=/loader.p8\n")
+    monkeypatch.setattr(snowflake_keygen, "ENV_PATH", env)
+
+    assert snowflake_keygen.main(["--user", "dbt"]) == 0
+    text = env.read_text()
+    assert "SNOWFLAKE_PRIVATE_KEY_PATH=/loader.p8" in text  # the loader's key is untouched
+    assert f"SNOWFLAKE_DBT_PRIVATE_KEY_PATH={tmp_path / 'keys' / 'c360_dbt_key.p8'}" in text
+    assert "SNOWFLAKE_DBT_USER=SVC_C360_DBT" in text
+    assert "SNOWFLAKE_DBT_ROLE=C360_TRANSFORMER" in text
+    out = capsys.readouterr().out
+    assert "ALTER USER SVC_C360_DBT SET RSA_PUBLIC_KEY" in out
+    assert "PASSPHRASE" not in out  # the secret never goes to the terminal
+    # a second run refuses to overwrite the key
+    assert snowflake_keygen.main(["--user", "dbt"]) == 1
+
+
 def test_recreate_replaces_tables_but_never_the_stage():
     conn = FakeConnection()
     executed = []

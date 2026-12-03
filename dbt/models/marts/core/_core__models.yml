@@ -1,0 +1,266 @@
+models:
+  # ---- dimensions ---------------------------------------------------------------------
+  - name: dim_date
+    description: One row per calendar day, 2016-2018. Facts' *_date columns (São Paulo days) join here.
+    columns:
+      - name: date_day
+        data_tests: [unique, not_null]
+
+  - name: dim_customers
+    description: >
+      One row per person (customer_unique_id), current values (Type 1): identity, latest
+      address, CRM tier. History of CRM attributes: dim_customer_crm_history.
+    columns:
+      - name: customer_key
+        description: Surrogate key, md5 of customer_unique_id (same value on every engine).
+        data_tests: [unique, not_null]
+      - name: customer_unique_id
+        data_tests: [unique, not_null]
+      - name: email
+        data_tests: [unique, not_null]
+      - name: state
+        data_tests: [not_null]
+      - name: crm_tier
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [Platinum, Gold, Silver]
+
+  - name: dim_products
+    columns:
+      - name: product_key
+        data_tests: [unique, not_null]
+      - name: product_id
+        data_tests: [unique, not_null]
+      - name: category_name
+        data_tests: [not_null]
+
+  - name: dim_sellers
+    columns:
+      - name: seller_key
+        data_tests: [unique, not_null]
+      - name: seller_id
+        data_tests: [unique, not_null]
+
+  - name: dim_campaigns
+    columns:
+      - name: campaign_key
+        data_tests: [unique, not_null]
+      - name: campaign_id
+        data_tests: [unique, not_null]
+
+  - name: dim_customer_crm_history
+    description: >
+      SCD Type 2: one row per version of each CRM contact, valid from valid_from until
+      valid_to (NULL = current). Built from snap_salesforce_contacts.
+    columns:
+      - name: crm_version_key
+        data_tests: [unique, not_null]
+      - name: contact_id
+        description: Exactly one current version per contact.
+        data_tests:
+          - not_null
+          - unique:
+              config:
+                where: "is_current"
+      - name: customer_key
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_customers')
+                field: customer_key
+      - name: valid_from
+        data_tests: [not_null]
+
+  # ---- facts --------------------------------------------------------------------------
+  - name: fct_orders
+    description: One row per order, with the person, delivery, money (BRL/USD), review, visit and attribution.
+    columns:
+      - name: order_id
+        data_tests: [unique, not_null]
+      - name: customer_key
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_customers')
+                field: customer_key
+      - name: purchase_date
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_date')
+                field: date_day
+      - name: usd_per_brl
+        description: Every purchase day has a rate (carried forward over weekends and holidays).
+        data_tests: [not_null]
+      - name: purchase_channel
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [direct, email, paid_search, paid_social, display, other, unknown]
+      - name: purchase_session_id
+        description: >
+          The visit in which the order was placed. Every order has one in this generated
+          usage data; real tracking would miss some (blocked trackers, phone orders).
+        data_tests:
+          - not_null:
+              config:
+                severity: warn
+      - name: email_attributed_campaign_id
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('dim_campaigns')
+                field: campaign_id
+      - name: customer_order_number
+        data_tests: [not_null]
+
+  - name: fct_order_items
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [order_id, order_item_id]
+    columns:
+      - name: customer_key
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_customers')
+                field: customer_key
+      - name: product_key
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_products')
+                field: product_key
+      - name: seller_key
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_sellers')
+                field: seller_key
+
+  - name: fct_payments
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [order_id, payment_sequential]
+    columns:
+      - name: customer_key
+        data_tests: [not_null]
+      - name: payment_value_usd
+        data_tests: [not_null]
+
+  - name: fct_reviews
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [review_id, order_id]
+    columns:
+      - name: customer_key
+        data_tests: [not_null]
+      - name: order_id
+        description: Exactly one row per order has is_order_review = true.
+        data_tests:
+          - unique:
+              config:
+                where: "is_order_review"
+
+  - name: fct_tickets
+    columns:
+      - name: ticket_id
+        data_tests: [unique, not_null]
+      - name: customer_key
+        description: >
+          NULL if the requester email matches no customer. Warn, don't fail: a real
+          helpdesk also gets mail from people who never bought.
+        data_tests:
+          - not_null:
+              config:
+                severity: warn
+          - relationships:
+              arguments:
+                to: ref('dim_customers')
+                field: customer_key
+      - name: order_id
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('fct_orders')
+                field: order_id
+      - name: created_date
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_date')
+                field: date_day
+
+  - name: fct_usage_daily
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [activity_date, user_hash]
+    columns:
+      - name: customer_key
+        description: Usage is keyed by login hashes, so every row must belong to an account.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_customers')
+                field: customer_key
+      - name: activity_date
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('dim_date')
+                field: date_day
+
+  - name: fct_marketing_touches
+    columns:
+      - name: event_id
+        data_tests: [unique, not_null]
+      - name: campaign_key
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_campaigns')
+                field: campaign_key
+      - name: customer_key
+        description: NULL for prospects (recipients who never bought).
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('dim_customers')
+                field: customer_key
+      - name: event_date
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_date')
+                field: date_day
+
+  - name: fct_ad_spend_daily
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [spend_date, channel, campaign_id]
+    columns:
+      - name: campaign_key
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_campaigns')
+                field: campaign_key
+      - name: spend_usd
+        data_tests: [not_null]

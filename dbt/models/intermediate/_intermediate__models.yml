@@ -1,0 +1,99 @@
+models:
+  - name: int_customer_identity
+    description: >
+      Identity resolution. Every customer identifier in every source, mapped to the person
+      (customer_unique_id) by one rule: normalized email, or its sha256. One row per
+      (source_system, source_identifier); unmatched identifiers are kept.
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [source_system, source_identifier]
+    columns:
+      - name: source_system
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [postgres, salesforce, helpdesk, usage, marketing]
+      - name: source_identifier
+        data_tests: [not_null]
+      - name: match_method
+        description: >
+          system_of_record (the spine itself), email_exact, email_normalized (matched only
+          after trim + lowercase), email_sha256, or unmatched.
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [system_of_record, email_exact, email_normalized, email_sha256, unmatched]
+      - name: customer_unique_id
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('stg_postgres__customer_accounts')
+                field: customer_unique_id
+      - name: customer_key
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('dim_customers')
+                field: customer_key
+
+  - name: int_geolocation_by_zip
+    description: One row per zip prefix; median coordinates of the points inside Brazil.
+    columns:
+      - name: zip_code_prefix
+        data_tests: [unique, not_null]
+      - name: latitude
+        data_tests:
+          - not_null
+          - dbt_utils.accepted_range:
+              arguments: {min_value: -33.8, max_value: 5.3}
+      - name: longitude
+        data_tests:
+          - not_null
+          - dbt_utils.accepted_range:
+              arguments: {min_value: -74.0, max_value: -34.7}
+
+  - name: int_fx_daily
+    description: One BRL->USD rate per calendar day, carried forward up to 7 days.
+    columns:
+      - name: date_day
+        data_tests: [unique, not_null]
+      - name: usd_per_brl
+        data_tests: [not_null]
+
+  - name: int_order_reviews
+    description: One review per order (the latest answered).
+    columns:
+      - name: order_id
+        data_tests: [unique, not_null]
+
+  - name: int_order_payment_reconciliation
+    description: Paid versus item price + freight, per order, with a reconciliation status.
+    columns:
+      - name: order_id
+        data_tests: [unique, not_null]
+      - name: reconciliation_status
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [match, installment_interest, no_items, no_payments,
+                         no_items_no_payments, mismatch]
+
+  - name: int_order_purchase_session
+    description: The visit in which each order was placed, and its channel.
+    columns:
+      - name: order_id
+        data_tests: [unique, not_null]
+      - name: session_channel
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [direct, email, paid_search, paid_social, display, other]
+
+  - name: int_customer_latest_address
+    columns:
+      - name: customer_unique_id
+        data_tests: [unique, not_null]

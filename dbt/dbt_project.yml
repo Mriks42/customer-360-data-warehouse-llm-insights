@@ -1,0 +1,48 @@
+# Customer 360 dbt project. Run it through make (make dbt-build-duckdb / dbt-build-snowflake),
+# which sets the profile directory, the target and DUCKDB_PATH.
+#
+# Layers (one folder each, one schema each):
+#   staging       one view per raw table: rename, cast, convert time zones, dedupe versions
+#   intermediate  reusable logic: identity resolution, FX per day, geolocation dedup, ...
+#   marts         the star schema (dims + facts) and mart_customer_360, as tables for BI
+#   snapshots     SCD Type 2 history of CRM contacts (state that can't be rebuilt later)
+
+name: customer_360
+version: "1.0.0"
+profile: customer_360
+
+model-paths: ["models"]
+macro-paths: ["macros"]
+snapshot-paths: ["snapshots"]
+test-paths: ["tests"]
+seed-paths: ["seeds"]
+clean-targets: ["target", "dbt_packages", "logs"]
+
+vars:
+  # The business clock. Olist stores São Paulo wall-clock time; every event also gets a
+  # São Paulo date, the same day rule as Phase 3's sessions.
+  business_timezone: America/Sao_Paulo
+  # "Today" for recency, churn and rolling windows. The data is historical (it ends in
+  # 2018), so the real current date would make every customer look churned. Empty means
+  # "the day after the last order in the data"; override with --vars '{as_of_date: ...}'.
+  as_of_date: ""
+
+models:
+  customer_360:
+    staging:
+      +schema: staging
+      +materialized: view  # cheap to create, always current; marts read them once per build
+    intermediate:
+      +schema: intermediate
+      +materialized: view
+    marts:
+      +schema: marts
+      +materialized: table  # BI tools query these repeatedly; small enough to rebuild in full
+
+snapshots:
+  customer_360:
+    +schema: snapshots
+
+data_tests:
+  customer_360:
+    +store_failures: false

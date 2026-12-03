@@ -1,0 +1,5 @@
+packages:
+  # Cross-database helpers: generate_surrogate_key, date_spine, and tests such as
+  # unique_combination_of_columns and expression_is_true. Works on Snowflake and DuckDB.
+  - package: dbt-labs/dbt_utils
+    version: 1.4.2

@@ -1,0 +1,35 @@
+# Connection profiles. Checked in on purpose: it holds no secrets, only env_var() lookups
+# (the values live in .env, which `make` loads). Default target: duckdb (local, free).
+#
+#   duckdb     the local file built by `make duckdb-raw` (same RAW tables as Snowflake)
+#   snowflake  the warehouse, as the SVC_C360_DBT service user (key pair) with the
+#              C360_TRANSFORMER role: it reads RAW and owns the schemas dbt builds
+
+customer_360:
+  target: "{{ env_var('DBT_TARGET', 'duckdb') }}"
+  outputs:
+    duckdb:
+      type: duckdb
+      path: "{{ env_var('DUCKDB_PATH', 'data/duckdb/customer_360.duckdb') }}"
+      schema: main
+      threads: 4
+      settings:
+        # Otherwise DuckDB shows TIMESTAMPTZ values, and casts them to dates, in the
+        # laptop's time zone. On Snowflake, the dbt user's TIMEZONE parameter is set to UTC
+        # by dbt/sql/setup_snowflake_dbt.sql, for the same reason.
+        TimeZone: UTC
+
+    snowflake:
+      type: snowflake
+      account: "{{ env_var('SNOWFLAKE_ACCOUNT', '') }}"
+      user: "{{ env_var('SNOWFLAKE_DBT_USER', '') }}"
+      role: "{{ env_var('SNOWFLAKE_DBT_ROLE', '') }}"
+      private_key_path: "{{ env_var('SNOWFLAKE_DBT_PRIVATE_KEY_PATH', '') }}"
+      private_key_passphrase: "{{ env_var('SNOWFLAKE_DBT_PRIVATE_KEY_PASSPHRASE', '') }}"
+      warehouse: "{{ env_var('SNOWFLAKE_WAREHOUSE', '') }}"
+      database: "{{ env_var('SNOWFLAKE_DATABASE', '') }}"
+      schema: MARTS  # default only; every model folder sets its own schema
+      threads: 4
+      query_tag: c360:dbt  # dbt's queries are easy to find (and cost) in query history
+      reuse_connections: true
+      connect_retries: 2

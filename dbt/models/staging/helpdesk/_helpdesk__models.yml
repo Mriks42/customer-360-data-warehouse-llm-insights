@@ -1,0 +1,56 @@
+models:
+  - name: stg_helpdesk__tickets
+    description: One row per support ticket (latest version), fields parsed from the API JSON.
+    columns:
+      - name: ticket_id
+        data_tests: [unique, not_null]
+      - name: requester_email
+        description: Normalized (trim + lowercase) requester email, used for matching.
+        data_tests: [not_null]
+      - name: requester_email_raw
+        description: The email exactly as the helpdesk sent it (~5% have case/space noise).
+      - name: status
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [new, open, pending, solved, closed]
+      - name: priority
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [low, normal, high, urgent]
+      - name: channel
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [email, web, chat, phone]
+      - name: satisfaction_rating
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [good, bad]
+      - name: created_at
+        data_tests: [not_null]
+      - name: updated_at
+        data_tests: [not_null]
+
+  - name: stg_helpdesk__ticket_comments
+    description: One row per ticket comment.
+    columns:
+      - name: comment_id
+        data_tests: [unique, not_null]
+      - name: ticket_id
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_helpdesk__tickets')
+                field: ticket_id
+      - name: author_type
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [customer, agent]
+      - name: created_at
+        data_tests: [not_null]

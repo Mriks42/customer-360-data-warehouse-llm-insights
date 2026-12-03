@@ -105,6 +105,13 @@ class TableLoad:
 ExtractFn = Callable[[str, Path], Extract]  # (load_id, workdir) -> Extract
 
 
+class Loader(Protocol):
+    """What the per-source load functions call. Two implementations: RawLoader (Snowflake,
+    below) and DuckDBRawLoader (ingestion/duckdb_io.py, the local copy for dbt)."""
+
+    def run(self, job: TableLoad, extract_fn: ExtractFn) -> LoadResult: ...
+
+
 @dataclass
 class LoadResult:
     load_id: str

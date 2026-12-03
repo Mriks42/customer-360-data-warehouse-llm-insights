@@ -43,6 +43,21 @@ class SnowflakeSettings:
             private_key_passphrase=os.environ.get("SNOWFLAKE_PRIVATE_KEY_PASSPHRASE") or None,
         )
 
+    @classmethod
+    def dbt_from_env(cls) -> SnowflakeSettings:
+        """The dbt service user (SVC_C360_DBT / C360_TRANSFORMER), for scripts that read
+        what dbt built. Same account, warehouse and database as the loader."""
+        return cls(
+            account=_require("SNOWFLAKE_ACCOUNT"),
+            user=_require("SNOWFLAKE_DBT_USER"),
+            role=_require("SNOWFLAKE_DBT_ROLE"),
+            warehouse=_require("SNOWFLAKE_WAREHOUSE"),
+            database=_require("SNOWFLAKE_DATABASE"),
+            private_key_path=Path(_require("SNOWFLAKE_DBT_PRIVATE_KEY_PATH")).expanduser(),
+            private_key_passphrase=os.environ.get("SNOWFLAKE_DBT_PRIVATE_KEY_PASSPHRASE") or None,
+            schema="MARTS",
+        )
+
 
 @dataclass(frozen=True)
 class HelpdeskSettings:

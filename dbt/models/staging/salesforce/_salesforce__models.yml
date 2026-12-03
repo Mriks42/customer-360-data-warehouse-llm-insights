@@ -1,0 +1,24 @@
+models:
+  - name: stg_salesforce__contacts
+    description: One row per CRM Contact; the input of snap_salesforce_contacts (SCD Type 2).
+    columns:
+      - name: contact_id
+        data_tests: [unique, not_null]
+      - name: email
+        description: Normalized (trim + lowercase).
+        data_tests: [unique, not_null]
+      - name: tier
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [Platinum, Gold, Silver]
+      - name: created_at
+        description: >
+          Parsed from Salesforce's '+0000' offset format. TRY_ parsing returns NULL instead
+          of failing, so not_null is what catches a format the engine can't read.
+        data_tests: [not_null]
+      - name: last_modified_at
+        data_tests: [not_null]
+      - name: system_modstamp
+        description: Salesforce's change marker (moves on any change).
+        data_tests: [not_null]

@@ -1,0 +1,16 @@
+sources:
+  - name: marketing
+    description: >
+      GENERATED daily CSV exports from the email and ad platforms, landed as text (casting
+      happens here, in staging). Identifies people only by sha256(lower(email)).
+    schema: raw
+    config:
+      loaded_at_field: _loaded_at
+      freshness:
+        warn_after: {count: 26, period: hour}
+        error_after: {count: 50, period: hour}
+    tables:
+      - name: marketing_campaigns
+      - name: marketing_email_events
+      - name: marketing_email_attributions
+      - name: marketing_ad_spend

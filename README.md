@@ -31,7 +31,7 @@ real.
 | 1. Sources: Postgres, generators, mock helpdesk API | **Done** |
 | 2. Ingestion into Snowflake `raw` | **Done** |
 | 3. PySpark sessionization of usage logs | **Done** |
-| 4. dbt: staging, identity resolution, star schema, Customer 360 mart | Not started |
+| 4. dbt: staging, identity resolution, star schema, Customer 360 mart | **Done** |
 | 5. Airflow + CI | Not started |
 | 6. LLM layer | Not started |
 | 7. BI-ready marts, text-to-SQL | Not started |
@@ -68,6 +68,9 @@ on a 10-core laptop). For a fast dev-scale run: `make sources SAMPLE_PCT=1 TARGE
 | `make spark-usage` | Raw usage logs → sessions + daily customer features as Parquet (PySpark, Phase 3) |
 | `make load-usage` | Load the Spark output into `RAW.USAGE_SESSIONS` and `RAW.USAGE_CUSTOMER_DAILY` |
 | `make check-usage` / `make check-usage-snowflake` | Phase 3 checks on the full data / plus load twice and compare (PASS/FAIL) |
+| `make duckdb-raw` | Build RAW in a local DuckDB file with the Phase 2 extractors (Phase 4) |
+| `make dbt-build-duckdb` / `make dbt-build-snowflake` | `dbt build` (models, snapshot, tests) locally / on Snowflake |
+| `make check-identity` / `make check-dbt-parity` | Identity resolution vs ground truth / every dbt model identical on both engines |
 
 Phase 2 needs two free accounts (Salesforce Developer Edition and a Snowflake trial); the
 one-time setup is in [Phase 2: How to run](#how-to-run). Phase 3 needs Java 21
@@ -707,6 +710,293 @@ One window: `make spark-usage START=2017-11-01 END=2017-12-01 CHUNK=day`, then
 - Raw files are partitioned by event time, so late-arriving events aren't modeled. Real
   trackers deliver late; the job would then reprocess recent windows.
 
+## Phase 4: dbt — staging, identity resolution, star schema, Customer 360
+
+### What was built
+
+A dbt project ([dbt/](dbt/)) that turns the raw tables into a star schema and one row per
+customer. The same models run on two engines: Snowflake (the warehouse) and a local DuckDB
+file (development, and CI in Phase 5).
+
+```
+RAW (19 source tables)
+  │  staging       21 views    one per raw table: rename, cast, convert time zones,
+  │                            normalize emails, keep the latest version of each record
+  ▼
+  │  intermediate   7 models   identity resolution, FX per day, geolocation dedup,
+  │                            payment reconciliation, one review per order, ...
+  ▼
+  │  marts         15 tables   6 dimensions, 8 facts, mart_customer_360
+  │  snapshots      1          SCD Type 2 history of CRM contacts
+```
+
+| Layer | Models |
+|---|---|
+| Dimensions | `dim_customers` (96,096), `dim_products` (32,951), `dim_sellers` (3,095), `dim_date` (1,096), `dim_campaigns` (145), `dim_customer_crm_history` (1,000 versions so far) |
+| Facts | `fct_orders` (99,441), `fct_order_items` (112,650), `fct_payments` (103,886), `fct_reviews` (99,224), `fct_tickets` (18,681), `fct_usage_daily` (769,409), `fct_marketing_touches` (679,192), `fct_ad_spend_daily` (2,373) |
+| 360 | `mart_customer_360` (96,096 customers) |
+
+`dim_campaigns`, `fct_ad_spend_daily` and `dim_customer_crm_history` go beyond the original
+model list: ad spend and campaigns are needed for return on ad spend in Power BI (Phase 7),
+and the history model makes the snapshot easy to query.
+
+### Two targets, one set of models
+
+dbt sees exactly the same raw tables on both engines, because the DuckDB copy is built by
+**the Phase 2 extractors, unchanged**. [ingestion/duckdb_io.py](ingestion/duckdb_io.py) is a
+second loader with the same `run(job, extract_fn)` interface as the Snowflake one; only the
+last step differs (DuckDB reads the extract files directly instead of `PUT` + `COPY`). The
+window replace, the row-count check before `COMMIT` and `LOAD_LOG` are the same.
+`make duckdb-raw` rebuilds the local RAW in **10.8 seconds**: 2,352,196 rows in the 17
+source tables (the same total Phase 2 verified in Snowflake) plus the 4,134,718 rows of the
+two Spark tables.
+
+- **Why:** development and tests cost nothing, and the two engines can be compared row
+  for row (below), which caught two bugs that only Snowflake had.
+- **Where the SQL differs**, models call small dispatch macros
+  ([dbt/macros/cross_db.sql](dbt/macros/cross_db.sql)): reading JSON fields, flattening
+  arrays (ticket comments, a session's order IDs), sha256, and time-zone conversion.
+  Everything else is SQL both engines share (`QUALIFY`, `TRY_CAST`, `MEDIAN`) or dbt's own
+  cross-database macros.
+- Things written to behave the same on both: `GREATEST` returns NULL on Snowflake if any
+  argument is NULL (DuckDB skips NULLs), so missing dates become a sentinel first;
+  `IGNORE NULLS` goes in different places, so the FX carry-forward uses a running `MAX`
+  instead; weekday and month names use `CASE`, because the engines name days differently.
+
+### Snowflake access
+
+dbt runs as its own service user, `SVC_C360_DBT` (key pair only), with the role
+`C360_TRANSFORMER`: it can read RAW (including tables created later) and create and own its
+schemas (`STAGING`, `INTERMEDIATE`, `MARTS`, `SNAPSHOTS`), and nothing else. The loader
+can't see what dbt builds and dbt can't write to RAW, so a leaked key exposes one job.
+The user's `TIMEZONE` is UTC, like the DuckDB session. Setup is a reviewable script:
+[dbt/sql/setup_snowflake_dbt.sql](dbt/sql/setup_snowflake_dbt.sql).
+
+### Conventions
+
+- **Time:** every timestamp in staging and the marts is UTC without a zone (`*_at`), and
+  every event also has a São Paulo business date (`*_date`) that joins to `dim_date`, the
+  same day rule as Phase 3's sessions. Olist's São Paulo wall-clock times are converted with
+  the time-zone database, so the daylight-saving periods Brazil had until 2019 are handled.
+  Plain UTC behaves the same on both engines and in BI tools.
+- **Latest version wins in staging.** Loads replace by window, so a record that changes
+  later lands again in a later window while its old row stays in the earlier one. Staging
+  keeps the latest version (`QUALIFY ROW_NUMBER()`); for order items and payments, the rows
+  of the order's latest version. Today every record appears once; the rule makes daily
+  incremental loads safe.
+- **Keys:** surrogate keys are an md5 hash of the natural key
+  (`dbt_utils.generate_surrogate_key`): deterministic, identical on both engines, no lookup
+  tables. Dates join on the date itself.
+- **No `SELECT *` against tables:** every model names its columns.
+- **Marts are tables, rebuilt in full** each run; staging and intermediate are views. The
+  biggest fact has 769,409 rows, so a full rebuild takes seconds and avoids the
+  late-arriving-data bugs of incremental models.
+
+### Identity resolution
+
+[int_customer_identity](dbt/models/intermediate/int_customer_identity.sql) maps every
+customer identifier in every source to the person (`customer_unique_id`), one row per
+(source, identifier). One rule for all: normalize the email (trim + lowercase), then compare
+it, or its sha256, with the spine (`customer_accounts`). The match is exact, not fuzzy:
+every source carries an email or its hash, and matching on names would only add false
+merges. Unmatched identifiers are kept, so match rates are visible instead of rows silently
+disappearing. Facts look people up here, so the rule lives in one place.
+
+| Source | Identifier | Match method | Identifiers |
+|---|---|---|---|
+| Postgres | `customer_unique_id` | system of record | 96,096 |
+| Salesforce | Contact Id → email | exact email | 1,000 |
+| Helpdesk | requester email as typed | exact email / after trim + lowercase | 17,447 / 958 |
+| Usage | login `user_hash` | sha256 of the email | 96,096 |
+| Marketing | `user_hash` | sha256 of the email / unmatched (prospects) | 56,753 / 18,200 |
+
+`make check-identity` ([scripts/check_identity.py](scripts/check_identity.py)) scores this
+against the generator's ground truth (`identity/*.csv`, `truth/ticket_labels.csv`), which
+never enters the warehouse: a real pipeline has no answer key. Latest run: **14/14 checks
+passed.** Precision and recall are 100% for every source; all 958 tickets (5.13%) with
+case/space noise in the email matched only after normalizing; all 18,200 prospect hashes
+stayed unmatched; dbt's sha256 equals the generator's for all 96,096 people. A singular
+test also checks that, for every ticket naming an order, the person found through the email
+is the order's customer.
+
+**Honest reading:** 100% is expected, because the generated noise is simple by design. The
+check proves the normalization handles it, that nobody is matched to the wrong person, and
+that people who aren't customers are kept, not dropped. Real data would add missing and
+mistyped emails, which exact matching can't fix.
+
+### Data traps handled
+
+| Trap | Rule | Measured |
+|---|---|---|
+| Olist `customer_id` is per order | People are `customer_unique_id`; `fct_orders` keeps the address used for each order (Olist's per-order customer record is a natural address history), `dim_customers` the latest | 96,096 people behind 99,441 `customer_id`s; 2,997 repeat buyers |
+| Reviews: repeated `review_id`s, several reviews per order | `fct_reviews` keeps every (review, order) pair; order-level metrics use the latest answered review (ties: highest `review_id`) | 547 orders with 2+ reviews, scores differ in 202; 768 orders without a review |
+| Several payment rows per order | [int_order_payment_reconciliation](dbt/models/intermediate/int_order_payment_reconciliation.sql): payments vs price + freight, with a status | 98,362 match, 249 card installment interest, 775 paid but never filled, 1 without payments, **54 unexplained (0.05%)**: the test warns on any and fails above 100 |
+| Geolocation: many points per zip | Drop points outside Brazil's bounding box, then the median latitude and longitude per zip prefix (no ties, unlike MODE, so both engines agree) | 1,000,163 points → 19,010 zips; 269 customers' zips have no coordinates |
+| Most customers order once | Lifecycle uses engagement as well as purchases (below) | 93,099 of 96,096 (96.9%) ordered once |
+| Weekend and holiday FX rates | Carry the last ECB rate forward, at most 7 days (the longest real gap is 5) | 243 of 798 days carried forward; every order has a USD rate |
+| Late delivery | Delivered on a later São Paulo day than the date-only estimate (the ticket generator's rule) | 6,535 late orders, the same count as Phase 1 |
+
+### SCD Type 2: CRM history
+
+[snap_salesforce_contacts](dbt/snapshots/snap_salesforce_contacts.yml) keeps every version
+of each CRM contact: timestamp strategy on `SystemModstamp` (Salesforce moves it on every
+change, and it becomes the version's `valid_from`), and a contact deleted in Salesforce gets
+its current row closed. Salesforce is reloaded in full, so RAW holds only the current state;
+the snapshot is the only place earlier tiers survive, and its history starts at the first
+run. [dim_customer_crm_history](dbt/models/marts/core/dim_customer_crm_history.sql) answers
+"which tier was this customer in on date X?".
+
+The snapshot reads the **raw** table (Id, SystemModstamp, the original JSON), not the
+staging view, as dbt recommends. It first read staging, and the parity check (below) found
+a timestamp that Snowflake parsed as NULL in staging: in a snapshot, such a bug is frozen
+into history. Now the history model parses the stored JSON, so a fix there repairs every
+version. A pytest ([tests/dbt/test_snapshot.py](tests/dbt/test_snapshot.py)) runs dbt on a
+throwaway DuckDB file: a promoted contact keeps both versions with `valid_to` at
+Salesforce's change time, a deleted contact is closed, and a run with no change adds
+nothing.
+
+### Customer 360 mart
+
+[mart_customer_360](dbt/models/marts/mart_customer_360.sql): one row per customer with
+identity, profile, CRM tier, orders and revenue (BRL and USD), reviews, support tickets,
+usage over the last 30 and 90 days, email engagement, and a lifecycle stage.
+
+- **As of a fixed date.** The data is historical, so the real current date would make every
+  customer look churned. The default is the day after the last order (2018-10-18); any date
+  can be passed (`--vars '{as_of_date: "2018-06-01"}'`), and activity on or after it is
+  ignored. Orders effectively stop at the end of August 2018 (16 in September, 4 in
+  October), an artifact of the Kaggle dataset.
+- **Lifecycle stage**, because 96.9% of customers ordered once and recency of purchase alone
+  would call nearly everyone churned. In order: `new` (one order, in the last 90 days),
+  `active_repeat` (2+ orders, the latest in the last 180 days; repeat buyers' median gap is
+  28 days, the 75th percentile 120), `engaged` (a visit or email click in the last 90 days),
+  `at_risk` (last order, visit or click 90-365 days ago), `churned` (nothing for over a year).
+
+| Stage | Customers | Share |
+|---|---|---|
+| at_risk | 54,002 | 56.2% |
+| churned | 17,646 | 18.4% |
+| engaged | 14,485 | 15.1% |
+| new | 8,991 | 9.4% |
+| active_repeat | 972 | 1.0% |
+
+**This distribution reflects the generator, not real behavior:** generated browsing runs
+from 30 days before a customer's first order to 90 days after their last, then stops; after
+that only email clicks show engagement. Revenue totals are real: 15,739,137.01 BRL
+(4,688,597.59 USD at each purchase day's rate) from orders that weren't canceled or
+unavailable.
+
+### Two ways to credit a channel
+
+`fct_orders.purchase_channel` is the channel of the visit in which the order was placed (its
+landing utm tags): 80,262 direct, 9,512 paid search, 6,410 paid social, 3,232 display and 25
+email. The email platform's own attribution (last click within 7 days) credits 3,232 orders
+to email. Both are right; they answer different questions. The generator opens a separate
+session for each email click, and the purchase happens later in a checkout session that
+arrives directly or from an ad, which is how last-session and last-click models disagree on
+real sites too.
+
+### Tests
+
+- **233 data tests:** unique/not_null keys, relationships from every fact to its
+  dimensions, accepted values, composite grains, source uniqueness for the snapshot key, and
+  5 singular tests ([dbt/tests/](dbt/tests/)): payment reconciliation; marts reconcile with
+  RAW (orders, people, items, payments in BRL, reviews, tickets, email events, usage days);
+  each ticket's order belongs to its requester; the 360 mart's totals equal the facts'
+  (customers, orders, revenue, sessions, tickets).
+- **6 dbt unit tests** on hand-written rows, for the logic that's easy to get subtly wrong:
+  identity matching, FX carry-forward, geolocation dedup, which review counts, reconciliation
+  status, lifecycle stage. Breaking the email rule on purpose (matching the email as typed)
+  makes the identity test fail.
+- `TRY_` casts return NULL instead of failing, so every parsed timestamp has a `not_null`
+  test; that is what catches a format an engine can't read.
+- **pytest:** 16 new unit tests (217 in total) for the DuckDB loader (type mapping, window
+  replace, re-run safety, rollback on a count mismatch) and the dbt key pair; 1 dbt test
+  (`make test-dbt`, the snapshot scenario above). The 18 Postgres integration tests still
+  pass.
+
+### Verification
+
+| Check | Result |
+|---|---|
+| `make dbt-build-duckdb` | 282 passed, 1 warning (the 54 unexplained payment mismatches), 0 errors: 43 models, 1 snapshot, 233 data tests, 6 unit tests |
+| `make dbt-build-snowflake` | identical: 282 passed, 1 warning, 0 errors |
+| Re-run on Snowflake | 282 passed; the snapshot added 0 rows (still 1,000, all current) |
+| `make check-identity` | 14/14 passed (above) |
+| `make check-dbt-parity` | **43/43 models identical** on DuckDB and Snowflake |
+
+[scripts/check_dbt_parity.py](scripts/check_dbt_parity.py) fingerprints every model in each
+engine, column by column: non-null counts, sums of numbers, counts of TRUE, min/max and the
+sum of epoch seconds of every date and timestamp (any shifted row changes it, e.g. a
+time-zone conversion that differs), and distinct counts and total length of text: 1,387
+measures over 43 models. Load metadata (`_loaded_at`) is skipped.
+
+### Traps found by running on Snowflake
+
+- **Quoted names are case-sensitive in Snowflake.** The ad-spend export has a column called
+  `date`, a keyword, so it must be quoted. Snowflake stores unquoted names in upper case, so
+  `"date"` doesn't exist there and `"DATE"` does; DuckDB ignores case even in quotes, so the
+  local build couldn't catch it. The first Snowflake build failed on that one model.
+- **Snowflake silently couldn't parse Salesforce timestamps.** Salesforce writes offsets as
+  `+0000` (no colon). DuckDB reads them; Snowflake's automatic format returned NULL for all
+  1,000 contacts, with no error. No mart used those columns, so every test passed; the
+  parity check found it. The parsing macro now falls back to explicit formats, the columns
+  have `not_null` tests, and the snapshot reads raw data (above).
+
+### Other changes
+
+- The helpdesk API's Docker image installed every project dependency, so adding dbt forced
+  a slow rebuild of an image that already carried Spark. It now installs only its own group
+  (`fastapi`, `uvicorn`, versions from the same `uv.lock`): the rebuild took 26 seconds,
+  and the image is 329 MB.
+
+### Performance and cost
+
+- DuckDB: `make duckdb-raw` 10.8 seconds; `dbt build` (283 nodes, 4 threads) 5.0 seconds.
+- Snowflake: `dbt build` took 36.8 seconds the first time and 33.8 seconds on the re-run,
+  on the X-Small warehouse with 4 threads.
+- Measured: all Phase 4 work on Snowflake (three `dbt build` runs, the first stopping at
+  one model, two parity checks and a few small queries) used **0.189 credits** on
+  `C360_WH`, per `WAREHOUSE_METERING_HISTORY` read shortly after the run. Phases 2-4
+  together: 1.831 credits.
+
+### How to run
+
+One-time Snowflake setup for dbt: `make snowflake-keygen-dbt` (creates the key pair and
+prints the `ALTER USER` line), paste the line into
+[dbt/sql/setup_snowflake_dbt.sql](dbt/sql/setup_snowflake_dbt.sql), and run the whole
+script in a Snowsight worksheet as ACCOUNTADMIN (select all, then run; the ▶ button alone
+runs only the statement under the cursor).
+
+```bash
+make up api                 # Postgres + helpdesk API (the DuckDB build reads them)
+make duckdb-raw             # RAW in data/duckdb/ from the sources (needs make spark-usage first)
+make dbt-build-duckdb       # all models, the snapshot, every test, locally
+make check-identity         # identity resolution vs the generator's ground truth
+make test-dbt               # the snapshot scenario (pytest)
+make dbt-build-snowflake    # the same on Snowflake (uses credits)
+make check-dbt-parity       # every model identical on both engines
+make dbt-docs               # the dbt docs site on :8080
+```
+
+One model and what depends on it: `make dbt-build-duckdb SELECT=fct_orders+`.
+
+### Known limitations
+
+- **Identity matching is exact.** It's complete here because generated noise is limited to
+  case and spaces; real sources would also have missing or mistyped emails.
+- **CRM history starts at the first snapshot run**, and changes between two runs collapse
+  into one version (a daily snapshot sees at most one change per day).
+- **Ticket status is as of the last load**, not as of the mart's as-of date: the helpdesk API
+  returns only the current state.
+- **The lifecycle distribution describes the generator** (browsing stops 90 days after the
+  last order), not real customers.
+- **dbt unit tests can't mock the raw JSON columns on both engines** (a string isn't parsed
+  into a VARIANT on Snowflake), so staging's JSON parsing is covered by not_null tests on
+  the real data and by the parity check instead.
+- Marts are rebuilt in full every run; at a larger scale, the big facts would become
+  incremental models.
+
 ## Repo layout
 
 ```
@@ -716,11 +1006,15 @@ sources/helpdesk_api FastAPI app, keyset pagination, Dockerfile
 sources/salesforce/  seed_contacts.py: upsert the generated contacts into the org
 ingestion/           snowflake_io.py (the load pattern), one module per source, cli.py
 ingestion/sql/       setup_snowflake.sql (account setup), raw_tables.sql (the raw contract)
+ingestion/duckdb_io  the DuckDB loader: same extractors, local RAW for dbt (Phase 4)
+dbt/                 models/{staging,intermediate,marts}, snapshots/, tests/ (singular),
+                     macros/ (cross-database), sql/setup_snowflake_dbt.sql, profiles.yml
 spark/               session.py (Spark settings), read_plan.py (windows), sessionize.py,
                      stitch.py (identity + daily features), schemas.py, job.py (CLI)
 scripts/             validate_sources.py, check_determinism.py, snowflake_keygen.py,
-                     check_ingestion.py, check_usage.py
+                     check_ingestion.py, check_usage.py, check_identity.py, check_dbt_parity.py
 tests/               unit tests + fixtures/olist and spark/fixture_events.py (hand-made
-                     edge cases), Postgres and Snowflake integration tests
-data/                (gitignored) olist/ inputs, generated/, landing/, spark/ (Phase 3 output)
+                     edge cases), Postgres and Snowflake integration tests, dbt/ (snapshot)
+data/                (gitignored) olist/ inputs, generated/, landing/, spark/ (Phase 3 output),
+                     duckdb/ (Phase 4 local warehouse)
 ```

@@ -1,0 +1,16 @@
+sources:
+  - name: usage
+    description: >
+      Built by the Phase 3 Spark job from GENERATED clickstream logs (the raw events stay
+      as files in the stage). Days are São Paulo calendar days of the session start.
+    schema: raw
+    config:
+      loaded_at_field: _loaded_at
+      freshness:
+        warn_after: {count: 26, period: hour}
+        error_after: {count: 50, period: hour}
+    tables:
+      - name: usage_sessions
+        description: One row per session (one device, no gap over 30 minutes).
+      - name: usage_customer_daily
+        description: One row per São Paulo day and user_hash (sha256 of the email).

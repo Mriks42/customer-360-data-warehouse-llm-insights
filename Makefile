@@ -4,6 +4,7 @@
 # Fast dev-scale run (1% of customers):   make sources SAMPLE_PCT=1 TARGET_EVENTS=500000
 # Load everything into Snowflake RAW:     make ingest-all   (Phase 2)
 # Sessions + daily usage features:        make spark-usage load-usage   (Phase 3)
+# dbt on a local DuckDB copy of RAW:       make duckdb-raw dbt-build-duckdb   (Phase 4)
 
 .DEFAULT_GOAL := help
 RUN := uv run --env-file .env
@@ -16,7 +17,9 @@ CHUNK ?= month
 .PHONY: help setup up down generate load-postgres api validate sources clean-sources \
         test test-integration test-snowflake lint format check-determinism \
         snowflake-keygen snowflake-whoami snowflake-init seed-salesforce ingest ingest-all \
-        check-ingestion spark-usage load-usage check-usage check-usage-snowflake
+        check-ingestion spark-usage load-usage check-usage check-usage-snowflake \
+        snowflake-keygen-dbt duckdb-raw dbt-deps dbt-build-duckdb dbt-build-snowflake \
+        dbt-debug-snowflake dbt-docs test-dbt check-identity check-dbt-parity
 
 help:
 	@grep -E '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  %-18s %s\n", $$1, $$2}'
@@ -114,3 +117,44 @@ check-usage: ## Phase 3 checks on the full data, local only (after make spark-us
 
 check-usage-snowflake: .env ## Phase 3 checks: local, then load into Snowflake twice and compare
 	$(RUN) python -m scripts.check_usage --snowflake
+
+# --- Phase 4: dbt ----------------------------------------------------------------------
+# dbt runs from the repo root with the profile in dbt/profiles.yml (env vars only, no
+# secrets). DuckDB is the default target: local and free. Snowflake only when named.
+
+export DUCKDB_PATH ?= $(CURDIR)/data/duckdb/customer_360.duckdb
+DBT := $(RUN) dbt
+DBT_DIRS := --project-dir dbt --profiles-dir dbt
+
+snowflake-keygen-dbt: ## Create the dbt service user's key pair (~/.snowflake) and print the public key
+	uv run python -m scripts.snowflake_keygen --user dbt
+
+duckdb-raw: .env ## RAW in local DuckDB from the sources (needs make up api, make spark-usage)
+	$(RUN) python -m ingestion.cli init --target duckdb --recreate
+	$(RUN) python -m ingestion.cli load --target duckdb --source all --chunk all
+	$(RUN) python -m ingestion.cli load --target duckdb --source usage_features --chunk all
+
+dbt-deps: ## Install dbt packages (dbt_utils), pinned in dbt/package-lock.yml
+	$(DBT) deps $(DBT_DIRS)
+
+dbt-build-duckdb: dbt-deps ## dbt build (models, snapshots, tests) on the local DuckDB file
+	$(DBT) build $(DBT_DIRS) --target duckdb $(if $(SELECT),--select $(SELECT),)
+
+test-dbt: dbt-deps ## dbt-on-DuckDB tests (snapshot history), no Docker or network
+	uv run pytest -m dbt
+
+dbt-debug-snowflake: .env ## Check dbt's Snowflake connection (SVC_C360_DBT)
+	$(DBT) debug $(DBT_DIRS) --target snowflake
+
+dbt-build-snowflake: .env dbt-deps ## dbt build on Snowflake (uses warehouse credits)
+	$(DBT) build $(DBT_DIRS) --target snowflake $(if $(SELECT),--select $(SELECT),)
+
+check-identity: ## Phase 4: score identity resolution (DuckDB build) against the generator's truth
+	uv run python -m scripts.check_identity
+
+check-dbt-parity: .env ## Phase 4: every dbt model identical on DuckDB and Snowflake (fingerprints)
+	$(RUN) python -m scripts.check_dbt_parity
+
+dbt-docs: dbt-deps ## Generate the dbt docs site from DuckDB and serve it on :8080
+	$(DBT) docs generate $(DBT_DIRS) --target duckdb
+	$(DBT) docs serve $(DBT_DIRS) --port 8080

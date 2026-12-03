@@ -1,0 +1,23 @@
+snapshots:
+  - name: snap_salesforce_contacts
+    description: >
+      SCD Type 2 history of CRM Contacts: one row per version of each contact, with
+      dbt_valid_from / dbt_valid_to. Salesforce is reloaded in full every run, so RAW holds
+      only the current state; this snapshot is the only place earlier tiers and account
+      managers survive. It can't be rebuilt: history starts at the first run.
+
+      It reads the raw table (Id, SystemModstamp, the original JSON), not the staging view,
+      as dbt recommends: anything a model computes can have a bug, and a bug in a snapshot's
+      input is frozen into history for good. (This happened during Phase 4: a timestamp
+      Snowflake couldn't parse came through staging as NULL.) dim_customer_crm_history
+      parses the stored JSON, so a parsing fix there repairs every version.
+    relation: source('salesforce', 'salesforce_contacts')
+    config:
+      unique_key: id
+      # timestamp: a new version whenever SystemModstamp moves (Salesforce updates it on
+      # every change, including system changes), and dbt_valid_from = that time.
+      strategy: timestamp
+      updated_at: system_modstamp
+      # A contact deleted in Salesforce gets its current row closed (dbt_valid_to set),
+      # instead of staying "current" forever.
+      hard_deletes: invalidate

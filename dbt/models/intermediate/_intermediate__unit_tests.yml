@@ -1,0 +1,163 @@
+# dbt unit tests: hand-written input rows -> expected output rows, for the logic that's
+# easy to get subtly wrong. They run before the model is built (dbt build), on mock data,
+# so they test the SQL itself, independent of what's in RAW.
+
+unit_tests:
+  - name: identity_matches_noisy_emails_and_hashes_and_keeps_unmatched
+    description: >
+      An email that differs only in case and spaces matches (email_normalized); a hash
+      matches through the spine's sha256; a repeated identifier gives one row; identifiers
+      matching nobody are kept as unmatched instead of dropped.
+    model: int_customer_identity
+    given:
+      - input: ref('stg_postgres__customer_accounts')
+        rows:
+          - {customer_unique_id: c_ana, email: ana.silva@example.com,
+             email_sha256: 7bda2560ce1bf126ff5df73ed84b6c9f8dd6064e33fc273eb05b7761e31c2b86}
+          - {customer_unique_id: c_bruno, email: bruno@example.org,
+             email_sha256: 3e9f3412151b8b034de888f74272cf1fd1b50f702bc92c4722dcae8162b44886}
+      - input: ref('stg_salesforce__contacts')
+        rows:
+          - {contact_id: 003A, email_raw: ana.silva@example.com, email: ana.silva@example.com}
+      - input: ref('stg_helpdesk__tickets')
+        rows:
+          - {ticket_id: 1, requester_email_raw: ana.silva@example.com,
+             requester_email: ana.silva@example.com}
+          - {ticket_id: 2, requester_email_raw: " Ana.Silva@Example.com",
+             requester_email: ana.silva@example.com}
+          - {ticket_id: 3, requester_email_raw: ana.silva@example.com,
+             requester_email: ana.silva@example.com}
+          - {ticket_id: 4, requester_email_raw: stranger@example.com,
+             requester_email: stranger@example.com}
+      - input: ref('stg_usage__customer_daily')
+        rows:
+          - {user_hash: 3e9f3412151b8b034de888f74272cf1fd1b50f702bc92c4722dcae8162b44886}
+      - input: ref('stg_usage__sessions')
+        rows:
+          - {session_id: s1, user_hash: 3e9f3412151b8b034de888f74272cf1fd1b50f702bc92c4722dcae8162b44886}
+          - {session_id: s2, user_hash: null}
+      - input: ref('stg_marketing__email_events')
+        rows:
+          - {event_id: e1, user_hash: 7bda2560ce1bf126ff5df73ed84b6c9f8dd6064e33fc273eb05b7761e31c2b86}
+          - {event_id: e2, user_hash: 80b5a0d4a54b43dc18f2973a28da21795f5e069ae20b955dea8b73a464fca0fb}
+      - input: ref('stg_marketing__email_attributions')
+        rows:
+          - {order_id: o1, user_hash: 7bda2560ce1bf126ff5df73ed84b6c9f8dd6064e33fc273eb05b7761e31c2b86}
+    expect:
+      rows:
+        - {source_system: postgres, source_identifier: c_ana, customer_unique_id: c_ana,
+           match_method: system_of_record, is_matched: true}
+        - {source_system: postgres, source_identifier: c_bruno, customer_unique_id: c_bruno,
+           match_method: system_of_record, is_matched: true}
+        - {source_system: salesforce, source_identifier: 003A, customer_unique_id: c_ana,
+           match_method: email_exact, is_matched: true}
+        - {source_system: helpdesk, source_identifier: ana.silva@example.com,
+           customer_unique_id: c_ana, match_method: email_exact, is_matched: true}
+        - {source_system: helpdesk, source_identifier: " Ana.Silva@Example.com",
+           customer_unique_id: c_ana, match_method: email_normalized, is_matched: true}
+        - {source_system: helpdesk, source_identifier: stranger@example.com,
+           customer_unique_id: null, match_method: unmatched, is_matched: false}
+        - {source_system: usage,
+           source_identifier: 3e9f3412151b8b034de888f74272cf1fd1b50f702bc92c4722dcae8162b44886,
+           customer_unique_id: c_bruno, match_method: email_sha256, is_matched: true}
+        - {source_system: marketing,
+           source_identifier: 7bda2560ce1bf126ff5df73ed84b6c9f8dd6064e33fc273eb05b7761e31c2b86,
+           customer_unique_id: c_ana, match_method: email_sha256, is_matched: true}
+        - {source_system: marketing,
+           source_identifier: 80b5a0d4a54b43dc18f2973a28da21795f5e069ae20b955dea8b73a464fca0fb,
+           customer_unique_id: null, match_method: unmatched, is_matched: false}
+
+  - name: fx_carries_rates_forward_over_weekends_and_holidays_but_not_past_7_days
+    model: int_fx_daily
+    given:
+      - input: ref('dim_date')
+        rows:
+          - {date_day: 2017-12-21}  # before the first published rate: no row
+          - {date_day: 2017-12-22}  # Friday
+          - {date_day: 2017-12-23}
+          - {date_day: 2017-12-24}
+          - {date_day: 2017-12-25}  # ECB holiday
+          - {date_day: 2017-12-26}  # ECB holiday
+          - {date_day: 2017-12-27}
+          - {date_day: 2018-01-04}  # 8 days after the last rate: too stale, no row
+      - input: ref('stg_fx__rates')
+        rows:
+          - {rate_date: 2017-12-22, usd_per_brl: 0.30}
+          - {rate_date: 2017-12-27, usd_per_brl: 0.31}
+    expect:
+      rows:
+        - {date_day: 2017-12-22, usd_per_brl: 0.30, rate_published_date: 2017-12-22, is_carried_forward: false}
+        - {date_day: 2017-12-23, usd_per_brl: 0.30, rate_published_date: 2017-12-22, is_carried_forward: true}
+        - {date_day: 2017-12-24, usd_per_brl: 0.30, rate_published_date: 2017-12-22, is_carried_forward: true}
+        - {date_day: 2017-12-25, usd_per_brl: 0.30, rate_published_date: 2017-12-22, is_carried_forward: true}
+        - {date_day: 2017-12-26, usd_per_brl: 0.30, rate_published_date: 2017-12-22, is_carried_forward: true}
+        - {date_day: 2017-12-27, usd_per_brl: 0.31, rate_published_date: 2017-12-27, is_carried_forward: false}
+
+  - name: order_review_is_the_latest_answered_with_a_deterministic_tie_break
+    model: int_order_reviews
+    given:
+      - input: ref('stg_postgres__order_reviews')
+        rows:
+          - {order_id: o1, review_id: r1, review_score: 1, answered_at: "2017-01-05 10:00:00"}
+          - {order_id: o1, review_id: r2, review_score: 5, answered_at: "2017-01-07 10:00:00"}
+          - {order_id: o2, review_id: ra, review_score: 2, answered_at: "2017-02-01 09:00:00"}
+          - {order_id: o2, review_id: rb, review_score: 4, answered_at: "2017-02-01 09:00:00"}
+          - {order_id: o3, review_id: r1, review_score: 1, answered_at: "2017-01-05 10:00:00"}
+    expect:
+      rows:
+        - {order_id: o1, review_id: r2, review_score: 5, reviews_on_order: 2}
+        - {order_id: o2, review_id: rb, review_score: 4, reviews_on_order: 2}
+        - {order_id: o3, review_id: r1, review_score: 1, reviews_on_order: 1}
+
+  - name: payment_reconciliation_statuses
+    model: int_order_payment_reconciliation
+    given:
+      - input: ref('stg_postgres__orders')
+        rows:
+          - {order_id: o_match, order_status: delivered}
+          - {order_id: o_interest, order_status: delivered}
+          - {order_id: o_no_items, order_status: unavailable}
+          - {order_id: o_no_payments, order_status: delivered}
+          - {order_id: o_mismatch, order_status: delivered}
+          - {order_id: o_neither, order_status: created}
+      - input: ref('stg_postgres__order_items')
+        rows:
+          - {order_id: o_match, order_item_id: 1, price_brl: 100.00, freight_brl: 10.00}
+          - {order_id: o_interest, order_item_id: 1, price_brl: 100.00, freight_brl: 10.00}
+          - {order_id: o_no_payments, order_item_id: 1, price_brl: 50.00, freight_brl: 5.00}
+          - {order_id: o_mismatch, order_item_id: 1, price_brl: 100.00, freight_brl: 10.00}
+      - input: ref('stg_postgres__order_payments')
+        rows:
+          # voucher + card adding up to the items is a match
+          - {order_id: o_match, payment_sequential: 1, payment_type: voucher,
+             payment_installments: 1, payment_value_brl: 60.00}
+          - {order_id: o_match, payment_sequential: 2, payment_type: credit_card,
+             payment_installments: 1, payment_value_brl: 50.00}
+          - {order_id: o_interest, payment_sequential: 1, payment_type: credit_card,
+             payment_installments: 10, payment_value_brl: 121.00}
+          - {order_id: o_no_items, payment_sequential: 1, payment_type: boleto,
+             payment_installments: 1, payment_value_brl: 30.00}
+          - {order_id: o_mismatch, payment_sequential: 1, payment_type: credit_card,
+             payment_installments: 1, payment_value_brl: 109.00}
+    expect:
+      rows:
+        - {order_id: o_match, reconciliation_status: match, difference_brl: 0.00}
+        - {order_id: o_interest, reconciliation_status: installment_interest, difference_brl: 11.00}
+        - {order_id: o_no_items, reconciliation_status: no_items, difference_brl: null}
+        - {order_id: o_no_payments, reconciliation_status: no_payments, difference_brl: null}
+        - {order_id: o_mismatch, reconciliation_status: mismatch, difference_brl: -1.00}
+        - {order_id: o_neither, reconciliation_status: no_items_no_payments, difference_brl: null}
+
+  - name: geolocation_drops_points_outside_brazil_and_takes_the_median
+    model: int_geolocation_by_zip
+    given:
+      - input: ref('stg_postgres__geolocation')
+        rows:
+          - {zip_code_prefix: "01000", latitude: -23.55, longitude: -46.63}
+          - {zip_code_prefix: "01000", latitude: -23.56, longitude: -46.64}
+          - {zip_code_prefix: "01000", latitude: -23.70, longitude: -46.90}
+          - {zip_code_prefix: "01000", latitude: 40.42, longitude: -3.70}   # Madrid: dropped
+          - {zip_code_prefix: "99999", latitude: 38.72, longitude: -9.14}   # only outside: no row
+    expect:
+      rows:
+        - {zip_code_prefix: "01000", latitude: -23.56, longitude: -46.64, points_used: 3}
