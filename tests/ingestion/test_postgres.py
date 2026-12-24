@@ -1,3 +1,4 @@
+import re
 from datetime import date, datetime
 from decimal import Decimal
 
@@ -20,9 +21,19 @@ def test_orders_query_selects_ddl_columns_and_filters_on_updated_at():
 def test_children_travel_with_their_order():
     for name in ("order_items", "order_payments"):
         q = build_query(PG_TABLES_BY_NAME[name])
-        assert f"FROM olist.{name} t JOIN orders o USING (order_id)" in q
+        assert f"FROM olist.{name} t JOIN olist.orders o USING (order_id)" in q
         assert "o.updated_at AS _window_key" in q
         assert "WHERE o.updated_at >= %(start)s AND o.updated_at < %(end)s" in q
+
+
+@pytest.mark.parametrize("name", list(PG_TABLES_BY_NAME))
+def test_every_table_in_a_query_is_schema_qualified(name):
+    """No query may depend on the search_path. A bare name resolves only when the
+    login role is named like the schema (the local role is `olist`; CI's is not)."""
+    q = build_query(PG_TABLES_BY_NAME[name])
+    tables = re.findall(r"\b(?:FROM|JOIN)\s+([\w.]+)", q)
+    assert tables, q
+    assert all(t.startswith("olist.") for t in tables), tables
 
 
 def test_reference_tables_are_full_reloads_without_where():

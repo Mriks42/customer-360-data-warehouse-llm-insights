@@ -1178,6 +1178,12 @@ the business day, with a link to the log. The webhook URL lives in `.env`
 - **`dbt deps` deletes and reinstalls `dbt_packages/`.** Running it while an Airflow task
   was using the packages failed that task (the retry passed). The CI script now runs it only
   when the packages are missing, and writes dbt's artifacts under `data/ci/`.
+- **A Phase 2 bug that only a clean machine could find.** The first CI run failed with
+  `relation "orders" does not exist`. The extract for order items and payments joined
+  `olist.order_items` to a bare `orders`. Postgres looks up bare table names in a schema
+  named after the login role first, and the local role happens to be called `olist`, so
+  every local run worked by coincidence. CI logs in as `c360`. Every table in the extract
+  queries now has its schema, and a unit test fails if any query names a table without one.
 
 ### Verification
 
@@ -1187,7 +1193,7 @@ the business day, with a link to the log. The webhook URL lives in `.env`
 | Failure drill (local) | Postgres stopped, one day backfilled: `ingest_postgres` failed three times (first try plus two retries, 5 minutes apart), then **exactly one alert** was posted, with the right text; the 94 dbt tasks never started. Postgres restarted and the task cleared: the run finished with 102 of 102 tasks succeeded, and no second alert |
 | `make airflow-test` | 22 passed (inside the Airflow image) |
 | `make ci-build` | `dbt build` 283 passed, 0 warnings, 0 errors; identity check 14 of 14 |
-| pytest | 234 unit tests and the dbt snapshot scenario passed |
+| pytest | 244 unit tests and the dbt snapshot scenario passed |
 
 [scripts/check_backfill.py](scripts/check_backfill.py) takes the Phase 4 parity fingerprints
 (counts, sums, min/max, distinct counts per column) of every table, backfills the days
