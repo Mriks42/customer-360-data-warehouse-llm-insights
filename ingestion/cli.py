@@ -1,4 +1,4 @@
-"""Command line for Phase 2 ingestion. Airflow (Phase 5) will call `load_source` directly.
+"""Command line for Phase 2 ingestion, also what the Airflow DAG runs (Phase 5).
 
     python -m ingestion.cli whoami                      # check the Snowflake login
     python -m ingestion.cli init [--recreate]           # create stage, file formats, raw tables
@@ -7,6 +7,11 @@
     python -m ingestion.cli load --source usage_features   # Spark output (Phase 3)
     python -m ingestion.cli init --target duckdb --recreate   # local copy of RAW for dbt (Phase 4)
     python -m ingestion.cli load --target duckdb --source all --chunk all
+    python -m ingestion.cli load --target duckdb --source all --salesforce-standin   # CI
+
+The Airflow DAG (Phase 5) runs `load` once per source and business day, with --chunk day.
+`--salesforce-standin` reads contacts from the generated CSV instead of the org
+(ingestion/salesforce_standin.py): CI has no org credentials.
 
 Incremental sources are loaded window by window (`--chunk`: day, month or all); full-reload
 sources (Postgres reference tables, Salesforce) load once per run regardless of the window.
@@ -127,8 +132,16 @@ def load_fx(loader: Loader, window: Window, chunk: Chunk) -> list[LoadResult]:
     ]
 
 
-def load_salesforce(loader: Loader, window: Window, chunk: Chunk) -> list[LoadResult]:
-    sf = salesforce.connect(SalesforceSettings.from_env())
+def load_salesforce(
+    loader: Loader, window: Window, chunk: Chunk, *, standin: bool = False
+) -> list[LoadResult]:
+    if standin:  # CI: no org, no secrets (see ingestion/salesforce_standin.py)
+        from ingestion.salesforce_standin import CsvSalesforce
+
+        log.warning("Salesforce STAND-IN: contacts from the generated CSV, not the org")
+        sf = CsvSalesforce.from_generated()
+    else:
+        sf = salesforce.connect(SalesforceSettings.from_env())
     job = TableLoad(salesforce.SOURCE, salesforce.RAW_TABLE, None)
     return [loader.run(job, partial(salesforce.extract, sf))]
 
@@ -187,6 +200,11 @@ def main(argv: list[str] | None = None) -> int:
     p_load.add_argument("--start", type=parse_date, help="default: start of the history")
     p_load.add_argument("--end", type=parse_date, help="exclusive; default: end of the history")
     p_load.add_argument("--chunk", choices=["day", "month", "all"], default="month")
+    p_load.add_argument(
+        "--salesforce-standin",
+        action="store_true",
+        help="CI only: read contacts from the generated CSV instead of the Salesforce org",
+    )
     for p in (p_init, p_load):
         p.add_argument("--target", choices=TARGETS, default="snowflake")
     args = parser.parse_args(argv)
@@ -237,7 +255,10 @@ def _load_all(loader: Loader, sources: Sequence[str], args: argparse.Namespace) 
         default = default_window(source)
         window = Window(args.start or default.start, args.end or default.end)
         log.info("=== %s %s", source, window)
-        results += load_source(loader, source, window, args.chunk)
+        if source == "salesforce" and getattr(args, "salesforce_standin", False):
+            results += load_salesforce(loader, window, args.chunk, standin=True)
+        else:
+            results += load_source(loader, source, window, args.chunk)
     rows = sum(r.rows_loaded for r in results)
     files = sum(r.files for r in results)
     print(f"Done: {len(results)} loads, {rows:,} rows, {files:,} files read.")

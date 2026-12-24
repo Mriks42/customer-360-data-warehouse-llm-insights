@@ -6,10 +6,13 @@ import pytest
 
 from ingestion.windows import Window
 from spark.read_plan import (
+    NOT_READY_EXIT,
     History,
     IncompleteHistoryError,
     check_history_complete,
     local_midnight_utc,
+    main,
+    missing_partitions,
     plan_read,
     simulated_history,
 )
@@ -103,3 +106,39 @@ def test_history_complete_check():
         check_history_complete({date(2017, 5, 6)}, local)  # must start at the first day
     with pytest.raises(IncompleteHistoryError, match="backfill"):
         check_history_complete(set(), local)
+
+
+# --- Readiness check used by the Airflow sensor (wait_for_usage_partitions) ---------------
+
+
+def make_partitions(root, *days: date) -> None:
+    for day in days:
+        (root / f"dt={day}").mkdir(parents=True)
+
+
+def test_missing_partitions_lists_undelivered_days(tmp_path):
+    window = Window(date(2017, 5, 10), date(2017, 5, 11))  # needs UTC 05-10 and 05-11
+    assert missing_partitions(window, HISTORY, tmp_path) == [date(2017, 5, 10), date(2017, 5, 11)]
+    make_partitions(tmp_path, date(2017, 5, 10))
+    assert missing_partitions(window, HISTORY, tmp_path) == [date(2017, 5, 11)]
+    make_partitions(tmp_path, date(2017, 5, 11))  # an empty folder counts: a day without events
+    assert missing_partitions(window, HISTORY, tmp_path) == []
+
+
+def test_the_day_after_the_history_is_never_required(tmp_path):
+    # The last São Paulo day would read UTC 2018-11-01, which is outside the history.
+    make_partitions(tmp_path, date(2018, 10, 31))
+    assert (
+        missing_partitions(Window(date(2018, 10, 31), date(2018, 11, 1)), HISTORY, tmp_path) == []
+    )
+
+
+def test_readiness_cli_exit_codes(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("C360_DATA_DIR", str(tmp_path))
+    usage = tmp_path / "landing" / "usage_logs"
+    args = ["--start", "2017-10-15", "--end", "2017-10-16"]  # DST start day in São Paulo
+    assert main(args) == NOT_READY_EXIT == 3  # the Airflow sensor's retry_exit_code
+    assert "not delivered yet: ['2017-10-15', '2017-10-16']" in capsys.readouterr().out
+    make_partitions(usage, date(2017, 10, 15), date(2017, 10, 16))
+    assert main(args) == 0
+    assert "all delivered" in capsys.readouterr().out

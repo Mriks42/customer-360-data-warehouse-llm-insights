@@ -1,8 +1,11 @@
-# Allowlist: the helpdesk API image only needs its own code and the lockfile.
-# Excluding data/ matters: it holds hundreds of MB of CSVs and GBs of logs.
+# Allowlist for both images built from the repo root: the helpdesk API and Airflow.
+# Neither image bakes in the pipeline code or data: the API needs only its own package,
+# and Airflow mounts the repo at runtime (docker-compose.yml). Excluding data/ matters:
+# it holds hundreds of MB of CSVs and GBs of logs.
 *
 !pyproject.toml
 !uv.lock
 !.python-version
 !sources/__init__.py
 !sources/helpdesk_api/
+!airflow/requirements.txt

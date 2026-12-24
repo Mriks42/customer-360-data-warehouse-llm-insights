@@ -533,6 +533,13 @@ def run(olist: OlistData, paths: Paths, cfg: Config, workers: int = 0) -> dict[s
         with ProcessPoolExecutor(workers, initializer=_init_worker, initargs=(ctx,)) as pool:
             for stats in pool.map(render_month, tasks):
                 totals.update(stats)
+    # A daily export is delivered every day, even with no events: an empty dt= folder.
+    # Readers (Spark, the stage loader) treat a missing folder as "not delivered yet", so
+    # small samples (CI) must not leave gaps. At full scale every day has events anyway.
+    day = cfg.sim_start.date()
+    while day < cfg.sim_end.date():
+        (paths.usage_logs / f"dt={day}").mkdir(exist_ok=True)
+        day += timedelta(days=1)
     return {
         "usage_events": totals["events"],
         "usage_files": totals["files"],

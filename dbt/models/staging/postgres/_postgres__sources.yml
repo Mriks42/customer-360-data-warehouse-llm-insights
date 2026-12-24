@@ -6,9 +6,9 @@ sources:
       stores them. customer_accounts is generated (synthetic email and name per person).
     schema: raw
     config:
-      loaded_at_field: _loaded_at
-      # Freshness means "the pipeline loaded recently", not "the business is live": the
-      # data itself is historical and ends in 2018. Phase 5 runs the loads daily.
+      # Freshness = time since the last successful load in RAW.LOAD_LOG, so a load whose
+      # window had no rows still counts (see macros/last_successful_load.sql).
+      loaded_at_query: "{{ last_successful_load(this) }}"
       freshness:
         warn_after: {count: 26, period: hour}
         error_after: {count: 50, period: hour}

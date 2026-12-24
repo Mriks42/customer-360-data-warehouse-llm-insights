@@ -1,0 +1,109 @@
+# CI for every pull request and every push to main. No secrets: nothing here touches
+# Snowflake or the Salesforce org, so it also runs on pull requests from forks.
+#
+#   lint-test    ruff + the unit tests + the dbt snapshot scenario (pytest -m dbt)
+#   dbt-duckdb   the whole pipeline on the committed ~1% Olist sample, ending in
+#                `dbt build` on DuckDB (scripts/ci_build.sh, same as `make ci-build`)
+#   airflow-dag  build the Airflow image and run the DAG integrity tests inside it
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+# A newer push to the same branch cancels the run in progress.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  UV_VERSION: "0.12.17"  # same as the Airflow image (airflow/Dockerfile)
+
+jobs:
+  lint-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+      - run: uv sync --frozen
+      - name: Lint
+        run: |
+          uv run ruff check .
+          uv run ruff format --check .
+      - name: Unit tests
+        run: uv run pytest
+      - name: dbt snapshot scenario (dbt on a throwaway DuckDB file)
+        run: |
+          uv run dbt deps --project-dir dbt --profiles-dir dbt
+          uv run pytest -m dbt
+
+  dbt-duckdb:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: c360
+          POSTGRES_PASSWORD: c360-ci  # throwaway container, only reachable from this job
+          POSTGRES_DB: c360
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U c360" --health-interval 3s
+          --health-timeout 3s --health-retries 30
+    env:
+      POSTGRES_HOST: localhost
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: c360
+      POSTGRES_PASSWORD: c360-ci
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6  # Spark
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: astral-sh/setup-uv@v10
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+      - run: uv sync --frozen
+      - name: Pipeline on the Olist sample, dbt build on DuckDB
+        run: scripts/ci_build.sh
+
+  airflow-dag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+      # Cosmos parses the dbt project with `dbt ls`, which needs the dbt packages.
+      - run: uv sync --frozen && uv run dbt deps --project-dir dbt --profiles-dir dbt
+      - uses: docker/setup-buildx-action@v4
+      - name: Build the Airflow image (layers cached between runs)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: airflow/Dockerfile
+          tags: c360-airflow:3.4.0
+          load: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: DAG integrity tests inside the image
+        run: |
+          # docker-compose.yml needs these to be set; none of them is used by the tests.
+          printf '%s\n' POSTGRES_USER=ci POSTGRES_PASSWORD=ci POSTGRES_DB=ci \
+            HELPDESK_API_TOKEN=ci AIRFLOW_DB_PASSWORD=ci AIRFLOW_JWT_SECRET=ci \
+            AIRFLOW_FERNET_KEY=Y2ktb25seS1ub3QtYS1yZWFsLWtleS0wMDAwMDAwMDA= \
+            "AIRFLOW_UID=$(id -u)" > .env
+          make airflow-test

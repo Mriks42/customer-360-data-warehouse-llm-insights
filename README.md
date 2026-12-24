@@ -32,7 +32,7 @@ real.
 | 2. Ingestion into Snowflake `raw` | **Done** |
 | 3. PySpark sessionization of usage logs | **Done** |
 | 4. dbt: staging, identity resolution, star schema, Customer 360 mart | **Done** |
-| 5. Airflow + CI | Not started |
+| 5. Airflow + CI | **Built, verified locally**; the Snowflake DAG and GitHub Actions run still to verify |
 | 6. LLM layer | Not started |
 | 7. BI-ready marts, text-to-SQL | Not started |
 
@@ -71,6 +71,10 @@ on a 10-core laptop). For a fast dev-scale run: `make sources SAMPLE_PCT=1 TARGE
 | `make duckdb-raw` | Build RAW in a local DuckDB file with the Phase 2 extractors (Phase 4) |
 | `make dbt-build-duckdb` / `make dbt-build-snowflake` | `dbt build` (models, snapshot, tests) locally / on Snowflake |
 | `make check-identity` / `make check-dbt-parity` | Identity resolution vs ground truth / every dbt model identical on both engines |
+| `make airflow-up` / `make airflow-down` | Start Airflow with the sources (UI on http://localhost:8081) / stop Airflow (Phase 5) |
+| `make airflow-backfill START=2017-10-14 END=2017-10-16 [DAG=c360_daily]` | Run business days through Airflow (default: the local DuckDB DAG) |
+| `make airflow-test` / `make check-backfill START= END=` | DAG tests inside the Airflow image / backfill twice, every table must be unchanged |
+| `make ci-build` | What CI runs: the whole pipeline on the 1% Olist sample, `dbt build` on DuckDB |
 
 Phase 2 needs two free accounts (Salesforce Developer Edition and a Snowflake trial); the
 one-time setup is in [Phase 2: How to run](#how-to-run). Phase 3 needs Java 21
@@ -997,6 +1001,261 @@ One model and what depends on it: `make dbt-build-duckdb SELECT=fct_orders+`.
 - Marts are rebuilt in full every run; at a larger scale, the big facts would become
   incremental models.
 
+## Phase 5: Airflow and CI
+
+### What was built
+
+- **Airflow 3.4 in Docker** ([airflow/](airflow/), profile `airflow` in
+  [docker-compose.yml](docker-compose.yml)): its own metadata Postgres, a scheduler
+  (LocalExecutor), the API server and UI on `localhost:8081`, and a DAG processor.
+- **One DAG file, two DAGs** ([airflow/dags/c360_daily.py](airflow/dags/c360_daily.py)):
+  `c360_daily` loads Snowflake and builds dbt there; `c360_daily_local` runs the same
+  extractors and models on the local DuckDB file. Like a dev and a prod deployment of the
+  same code, they keep separate run histories, so a day backfilled locally never counts as
+  done in Snowflake.
+- **Slack alerts** when a task fails after its retries.
+- **GitHub Actions CI** ([.github/workflows/ci.yml](.github/workflows/ci.yml)) on every pull
+  request and push to `main`: lint and unit tests; the whole pipeline on a committed 1%
+  sample of Olist, ending in `dbt build` on DuckDB; the Airflow image built and the DAG
+  tests run inside it.
+
+```
+ingest_postgres ──┐
+ingest_helpdesk ──┤
+ingest_marketing ─┤
+ingest_fx ────────┼──► dbt: 19 freshness checks, 44 model/snapshot builds, 31 tests
+ingest_salesforce ┤
+ingest_usage_logs ┤    (Snowflake only: raw files to the stage)
+wait_for_usage_partitions ──► spark_usage ──► load_usage_features ┘
+```
+
+`c360_daily` has 103 tasks and `c360_daily_local` 102 (DuckDB has no stage, so no
+`ingest_usage_logs`).
+
+### How Airflow runs the pipeline
+
+- **Two Python environments in one image** ([airflow/Dockerfile](airflow/Dockerfile)).
+  Airflow and Cosmos live in Airflow's own environment; the pipeline (ingestion, Spark,
+  dbt) lives in a second one, `/opt/c360-venv`, built from `uv.lock`. Tasks run the
+  project's existing command-line tools with that environment, and Cosmos calls its `dbt`.
+  - *Why:* dbt and Airflow pin some of the same libraries to different versions, a known
+    source of conflicts when they share an environment. This way the tasks run exactly the
+    versions the tests and `make` use, and the pipeline code never imports Airflow.
+- **The code is mounted, not copied:** the repo read-only, `data/` read-write (Spark output
+  and the DuckDB file), `~/.snowflake` read-only for the encrypted keys. Editing a DAG or
+  the pipeline needs no rebuild; only a change to `uv.lock` does. The image also has Java 21
+  for Spark, which runs in local mode inside the scheduler container (3 GB driver).
+- **Airflow's metadata database is its own container**, not the Olist Postgres: that one
+  plays a source system, and a source system shouldn't hold the orchestrator's state.
+- **No new Snowflake objects:** ingestion signs in as `SVC_C360_LOADER` and dbt as
+  `SVC_C360_DBT`, as before.
+
+### One run = one business day
+
+- **Schedule:** midnight in São Paulo, with data intervals
+  (`CronDataIntervalTimetable("0 0 * * *", timezone="America/Sao_Paulo")`). The run for day
+  D covers [D 00:00, D+1 00:00) São Paulo time. São Paulo is the business's clock: Olist's
+  timestamps, `dim_date` and Phase 3's session day rule all use it. The interval is set
+  explicitly because Airflow 3's default cron timetable no longer creates data intervals.
+- **Each task reads D in its source's own clock**, which the command-line tools already
+  did: Postgres and Spark take São Paulo days, the helpdesk, marketing, FX and raw usage
+  logs take UTC days.
+- **Daylight saving time:** on the days Brazil's DST began, local midnight didn't exist
+  (clocks jumped to 01:00), and the interval starts at 01:00. The business day is taken
+  as the São Paulo date of the interval's start, so it's right either way. Tests cover the
+  23-hour day (2017-10-15) and the 25-hour day (2018-02-17).
+- **The data is historical** (2016-09 to 2018-10): `end_date` is the last simulated day and
+  catchup is off, so the scheduler never starts a run by itself. Runs come from backfills
+  (`make airflow-backfill`) or manual triggers. Both DAGs are paused when created.
+
+### dbt as Airflow tasks (Cosmos)
+
+[Astronomer Cosmos](https://github.com/astronomer/astronomer-cosmos) turns the dbt project
+into Airflow tasks:
+
+- **One task per model or snapshot, running `dbt build --select <model>`:** the model, then
+  its own tests, so a failing test stops the models that depend on it, as in a plain
+  `dbt build`. A failed model can be retried alone, and the UI shows which one failed.
+- **Tests with two parents get their own task** (27 relationship tests and 3 singular
+  tests), after both parents. Otherwise a relationship test would run inside one model's
+  task before the other model was rebuilt. The snapshot's source uniqueness test is the
+  31st test task.
+- **One freshness task per source table**, upstream of the staging model that reads it, so
+  a stale source stops only the models that use it.
+- **No `dbt deps` at run time:** the packages are installed once (`make dbt-deps`, pinned in
+  `package-lock.yml`), not fetched from the network by every task.
+- **The 360 mart's as-of date stays data-driven** (Phase 4's default, the day after the last
+  order). The marts are rebuilt in full, so backfilling an old day must not roll them back
+  to that day.
+
+### Making reruns and backfills safe
+
+- **Every task is idempotent:** loads replace their window, reference tables reload in
+  full, Spark overwrites the day's partitions, dbt rebuilds the marts, and the snapshot adds
+  no version when nothing changed. Re-running any day gives the same tables (verified below).
+- **One day at a time:** `max_active_runs=1`, and backfills are created with
+  `--max-active-runs 1`. The usage daily table and the marts are rebuilt from everything
+  loaded so far, and DuckDB allows one writer.
+- **One writer on DuckDB:** every local task that writes to the DuckDB file takes the single
+  slot of the `duckdb` pool.
+- **Retries and time limits:** every task retries twice, five minutes apart, and every task
+  has a 30-minute `execution_timeout`, so a stuck query can't keep the warehouse running.
+- **Waiting for late data:** sessions for São Paulo day D need raw files for UTC days D and
+  D+1. `wait_for_usage_partitions` checks for them (`python -m spark.read_plan`) in
+  reschedule mode, so it holds no worker slot while waiting. In this simulation the files
+  are always there. Exit code 3 means "not delivered yet, check again later"; any other
+  failure (a crash, bad arguments) fails the task at once instead of polling for a day.
+
+### Source freshness from the load log
+
+Freshness used to be the newest `_loaded_at` in each raw table. With daily loads that's
+wrong: many windows are legitimately empty (no FX rates on weekends, a day without reviews),
+an empty load inserts no rows, and the table looked stale although its load had run and
+succeeded. Every source now uses `loaded_at_query` with
+[last_successful_load](dbt/macros/last_successful_load.sql): the last successful load of
+that table in `RAW.LOAD_LOG`, which records every load, including empty ones.
+
+### Alerts
+
+A task-level failure callback sends a Slack message through an incoming webhook
+(`SlackWebhookNotifier` from Airflow's Slack provider). It fires only after the last retry
+fails, so transient errors don't page anyone, and the message names the DAG, the task and
+the business day, with a link to the log. The webhook URL lives in `.env`
+(`SLACK_WEBHOOK_URL`); without it, no callback is attached.
+
+### CI
+
+| Job | What it runs |
+|---|---|
+| `lint-test` | ruff, the unit tests, the dbt snapshot scenario |
+| `dbt-duckdb` | [scripts/ci_build.sh](scripts/ci_build.sh) (same as `make ci-build`): generators on the Olist sample, Postgres load, the helpdesk API, Spark, RAW in DuckDB, `dbt build`, identity check against the generator's ground truth |
+| `airflow-dag` | builds the Airflow image (layers cached between runs) and runs the DAG tests inside it |
+
+- **The Olist sample** ([tests/fixtures/olist_sample/](tests/fixtures/olist_sample/), 1.1 MB):
+  customers whose `sha256(customer_unique_id)` falls in the first 1%, all their orders
+  (950), those orders' items, payments and reviews, the products and sellers they
+  reference, and up to 5 geolocation rows per zip prefix. Every reference resolves inside
+  the sample, and each record is copied byte for byte
+  ([scripts/make_ci_sample.py](scripts/make_ci_sample.py)). Olist's license (CC BY-NC-SA
+  4.0) allows sharing a subset with attribution; the folder's README carries it.
+- **No secrets in CI**, so it also runs on pull requests from forks. The one source that
+  needs credentials is Salesforce, so CI uses a stand-in
+  ([ingestion/salesforce_standin.py](ingestion/salesforce_standin.py)): it answers the two
+  calls ingestion makes to the org (`describe` and the SOQL query) from the generated
+  contacts file, shaped as the real org returns them (same field mapping as the seeding
+  script, the org's state names, stable IDs and timestamps). Everything after the client
+  is the real extractor and loader. FX rates come from the public Frankfurter API, which
+  needs no key.
+- **Same tests at fixture scale:** the sample runs every model and every test of the full
+  build. None were loosened for the small data.
+
+### Traps found while building
+
+- **A backfill ignores the DAG's `max_active_runs`.** In Airflow 3, a backfill has its own
+  limit (default 10), so the first idempotency check ran three days at the same time. The
+  backfill command now passes `--max-active-runs 1`.
+- **One backfill per DAG at a time, and "done" comes late.** Airflow marks a backfill
+  complete about half a minute after its last run ends (28 seconds, measured), and refuses a
+  new one until then. The idempotency check retries for up to 5 minutes.
+- **A paused DAG's backfill runs stay queued.** Airflow 3 doesn't start them, with no error.
+  `make airflow-backfill` unpauses the DAG first; with `end_date` in the past and catchup
+  off, that starts nothing else.
+- **Backfill dates are logical dates.** A run's logical date is São Paulo midnight, 02:00 or
+  03:00 UTC, so `--to-date 2017-10-16` would leave out 2017-10-16. The make target passes
+  00:00 UTC on the first day to 12:00 UTC on the last, which covers exactly those days
+  whatever the DST offset.
+- **No Fernet key means one key per container.** Airflow encrypts stored variables and
+  connections with a Fernet key; with none configured, each container generated its own at
+  start, so the scheduler couldn't read the parse cache that the DAG processor had stored
+  (`Can't decrypt _val`). All containers now share `AIRFLOW_FERNET_KEY` from `.env`.
+- **Alert links used the container's port.** The first drill alert linked to
+  `localhost:8080`, the API server's port inside Docker; the UI is on `localhost:8081`.
+  `AIRFLOW__API__BASE_URL` now tells Airflow its public address.
+- **Small samples have days without events.** The 1% sample had 26 days with no usage
+  events, so the generator wrote no folder for them, and Spark and the stage loader read a
+  missing folder as "not delivered yet". The generator now writes an empty folder for every
+  day, as a daily export would.
+- **`dbt deps` deletes and reinstalls `dbt_packages/`.** Running it while an Airflow task
+  was using the packages failed that task (the retry passed). The CI script now runs it only
+  when the packages are missing, and writes dbt's artifacts under `data/ci/`.
+
+### Verification
+
+| Check | Result |
+|---|---|
+| `make check-backfill` on `c360_daily_local`, business days 2017-10-14 to 2017-10-16 (around the São Paulo DST start) | 6 of 6 runs succeeded, one day at a time. **35 of 35 tables identical** before, after the first backfill and after the second: every RAW table except `LOAD_LOG`, every mart and the CRM snapshot, compared on 1,126 measures |
+| Failure drill (local) | Postgres stopped, one day backfilled: `ingest_postgres` failed three times (first try plus two retries, 5 minutes apart), then **exactly one alert** was posted, with the right text; the 94 dbt tasks never started. Postgres restarted and the task cleared: the run finished with 102 of 102 tasks succeeded, and no second alert |
+| `make airflow-test` | 22 passed (inside the Airflow image) |
+| `make ci-build` | `dbt build` 283 passed, 0 warnings, 0 errors; identity check 14 of 14 |
+| pytest | 234 unit tests and the dbt snapshot scenario passed |
+
+[scripts/check_backfill.py](scripts/check_backfill.py) takes the Phase 4 parity fingerprints
+(counts, sums, min/max, distinct counts per column) of every table, backfills the days
+through the running scheduler, fingerprints again, backfills again, and compares all three.
+Load metadata (`_loaded_at`, `_load_id`) is skipped, since it records when a row was loaded.
+
+The drill's alert went to a small local server standing in for the Slack webhook, so it
+proves the whole path from the failed task to the HTTP request with the alert text; it
+doesn't prove delivery into a real Slack workspace.
+
+**Not verified yet:** the Snowflake DAG (`c360_daily`) and the workflow on GitHub Actions.
+
+### Performance and cost
+
+- **One business day on the local DAG took 5.7 to 6.2 minutes** (6 runs). Most of it is the
+  94 dbt tasks running one at a time through the DuckDB pool, each starting dbt and parsing
+  the project (median 2.4 seconds per task, first single run); in that run ingestion took
+  about 17 seconds and Spark 33 seconds.
+- **`make ci-build` took 55.9 seconds** locally on a 10-core laptop: generators 3 seconds,
+  Spark 44 seconds, RAW in DuckDB 1 second, `dbt build` 5 seconds.
+- **Airflow image:** this project's layers add 1.4 GB to the official 3.3 GB image (the
+  project venv 1.13 GB, Java 0.21 GB, uv and Cosmos the rest); `docker images` reports
+  5.4 GB in total. The six containers use about 1.3 GB of memory when idle, and Spark's
+  driver is allowed up to 3 GB while it runs.
+- **Snowflake credits:** not measured yet (the Snowflake DAG hasn't run).
+
+### How to run
+
+One-time: `make airflow-build` (the image, a few minutes the first time). For Slack alerts,
+create an incoming webhook in a Slack workspace and put its URL in `.env` as
+`SLACK_WEBHOOK_URL`.
+
+```bash
+make airflow-up                       # Airflow + Postgres + the helpdesk API; UI on :8081
+make airflow-test                     # DAG tests inside the Airflow image
+make airflow-backfill START=2017-10-14 END=2017-10-16              # local DuckDB DAG
+make airflow-backfill DAG=c360_daily START=2018-02-16 END=2018-02-17  # Snowflake (credits)
+make airflow-runs DAG=c360_daily      # runs and their states
+make check-backfill START=2017-10-14 END=2017-10-16   # backfill twice, compare every table
+make ci-build                         # what CI runs, locally (writes under data/ci/)
+make airflow-down                     # stop Airflow, keep the sources running
+```
+
+If another local service already uses port 5432 or 8000, set `POSTGRES_PORT` and
+`HELPDESK_PORT` (and `HELPDESK_API_URL`) in `.env`; only the laptop side changes, since
+Airflow reaches both over the Docker network.
+
+The local DAG needs RAW in DuckDB first (`make duckdb-raw`, Phase 4) and the Spark output
+for the days before the backfill (`make spark-usage`, Phase 3): the usage daily table is
+rebuilt from the whole local session history.
+
+### Known limitations
+
+- **One machine.** LocalExecutor runs tasks inside the scheduler container, and Spark runs
+  there in local mode. A larger setup would use the Celery or Kubernetes executor and a
+  Spark cluster; the DAG wouldn't change.
+- **Raw usage logs are on the laptop's disk**, mounted into Airflow. In production they
+  would arrive in object storage or the Snowflake stage, and the sensor would check there.
+- **A backfill of N days rebuilds the marts N times.** That's cheap here (seconds per
+  build), but on Snowflake each day costs a full dbt build; for long backfills, loading all
+  days first and building once would be cheaper.
+- **CI never touches Snowflake or Salesforce.** The stand-in doesn't exercise Salesforce
+  authentication or the API itself, and Snowflake-only SQL problems (like the two in
+  Phase 4) are caught by the parity check, which runs by hand.
+- **Each dbt task parses the project again** (about 2 seconds), and on Snowflake each one
+  opens its own session. One `dbt build` would be faster; one task per model buys
+  per-model retries and visibility.
+
 ## Repo layout
 
 ```
@@ -1007,14 +1266,18 @@ sources/salesforce/  seed_contacts.py: upsert the generated contacts into the or
 ingestion/           snowflake_io.py (the load pattern), one module per source, cli.py
 ingestion/sql/       setup_snowflake.sql (account setup), raw_tables.sql (the raw contract)
 ingestion/duckdb_io  the DuckDB loader: same extractors, local RAW for dbt (Phase 4)
+airflow/             Dockerfile, dags/c360_daily.py (both DAGs), tests/ (run inside the image)
+.github/workflows/   ci.yml: lint + tests, pipeline on the Olist sample, Airflow DAG tests
 dbt/                 models/{staging,intermediate,marts}, snapshots/, tests/ (singular),
                      macros/ (cross-database), sql/setup_snowflake_dbt.sql, profiles.yml
 spark/               session.py (Spark settings), read_plan.py (windows), sessionize.py,
                      stitch.py (identity + daily features), schemas.py, job.py (CLI)
 scripts/             validate_sources.py, check_determinism.py, snowflake_keygen.py,
-                     check_ingestion.py, check_usage.py, check_identity.py, check_dbt_parity.py
+                     check_ingestion.py, check_usage.py, check_identity.py, check_dbt_parity.py,
+                     check_backfill.py, make_ci_sample.py, ci_build.sh (Phase 5)
 tests/               unit tests + fixtures/olist and spark/fixture_events.py (hand-made
-                     edge cases), Postgres and Snowflake integration tests, dbt/ (snapshot)
+                     edge cases), fixtures/olist_sample (the 1% sample CI runs on),
+                     Postgres and Snowflake integration tests, dbt/ (snapshot)
 data/                (gitignored) olist/ inputs, generated/, landing/, spark/ (Phase 3 output),
-                     duckdb/ (Phase 4 local warehouse)
+                     duckdb/ (Phase 4 local warehouse), ci/ (make ci-build)
 ```
