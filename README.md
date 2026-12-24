@@ -32,7 +32,7 @@ real.
 | 2. Ingestion into Snowflake `raw` | **Done** |
 | 3. PySpark sessionization of usage logs | **Done** |
 | 4. dbt: staging, identity resolution, star schema, Customer 360 mart | **Done** |
-| 5. Airflow + CI | **Built, verified locally**; the Snowflake DAG and GitHub Actions run still to verify |
+| 5. Airflow + CI | **Built, verified locally and on GitHub Actions**; the Snowflake DAG and a real Slack alert still to verify |
 | 6. LLM layer | Not started |
 | 7. BI-ready marts, text-to-SQL | Not started |
 
@@ -1194,6 +1194,7 @@ the business day, with a link to the log. The webhook URL lives in `.env`
 | `make airflow-test` | 22 passed (inside the Airflow image) |
 | `make ci-build` | `dbt build` 283 passed, 0 warnings, 0 errors; identity check 14 of 14 |
 | pytest | 244 unit tests and the dbt snapshot scenario passed |
+| GitHub Actions, on the Phase 5 pull request | All 3 jobs passed: lint and unit tests; the full pipeline on the 1% sample (`dbt build` 283 passed, 0 warnings; identity check 14 of 14); the DAG tests inside the Airflow image. The first two runs failed: an action version that doesn't exist, then the Phase 2 bug in the traps above |
 
 [scripts/check_backfill.py](scripts/check_backfill.py) takes the Phase 4 parity fingerprints
 (counts, sums, min/max, distinct counts per column) of every table, backfills the days
@@ -1204,7 +1205,8 @@ The drill's alert went to a small local server standing in for the Slack webhook
 proves the whole path from the failed task to the HTTP request with the alert text; it
 doesn't prove delivery into a real Slack workspace.
 
-**Not verified yet:** the Snowflake DAG (`c360_daily`) and the workflow on GitHub Actions.
+**Not verified yet:** the Snowflake DAG (`c360_daily`), and alert delivery into a real Slack
+workspace.
 
 ### Performance and cost
 
@@ -1214,6 +1216,10 @@ doesn't prove delivery into a real Slack workspace.
   about 17 seconds and Spark 33 seconds.
 - **`make ci-build` took 55.9 seconds** locally on a 10-core laptop: generators 3 seconds,
   Spark 44 seconds, RAW in DuckDB 1 second, `dbt build` 5 seconds.
+- **CI on GitHub's hosted runners took 2 minutes 39 seconds** from start to finish, the
+  three jobs running in parallel: lint and unit tests 1:33, the pipeline job 2:13 (the
+  pipeline itself 97 seconds), the Airflow DAG job 2:32 with the image layers cached. The
+  first image build, with an empty cache, made that job take 4:50.
 - **Airflow image:** this project's layers add 1.4 GB to the official 3.3 GB image (the
   project venv 1.13 GB, Java 0.21 GB, uv and Cosmos the rest); `docker images` reports
   5.4 GB in total. The six containers use about 1.3 GB of memory when idle, and Spark's
