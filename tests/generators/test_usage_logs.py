@@ -151,6 +151,18 @@ def test_customer_sample_zero_leaves_only_anonymous_traffic(olist, paths, small)
     assert events and not any(e["event_type"] in ("login", "purchase") for e in events)
 
 
+def test_every_day_is_delivered_even_without_events(olist, paths, small):
+    # 3,000 events over 26 months leave many days empty; each still gets its dt= folder,
+    # because Spark and the stage loader read a missing folder as "not delivered yet".
+    stats, events = generate(olist, paths, small)
+    folders = sorted(p.name for p in paths.usage_logs.iterdir())
+    days = (small.sim_end.date() - small.sim_start.date()).days
+    assert len(folders) == days
+    assert folders[0] == f"dt={small.sim_start.date()}"
+    assert len({e["_dt"] for e in events}) < days  # some folders really are empty
+    assert stats["usage_files"] == sum(1 for _ in paths.usage_logs.glob("dt=*/*.jsonl.gz"))
+
+
 def test_gap_distribution():
     r = random.Random(1)
     assert all(usage_logs.draw_gap_ms(r, 0.0) <= 15 * 60_000 for _ in range(10_000))

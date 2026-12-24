@@ -5,6 +5,7 @@
 # Load everything into Snowflake RAW:     make ingest-all   (Phase 2)
 # Sessions + daily usage features:        make spark-usage load-usage   (Phase 3)
 # dbt on a local DuckDB copy of RAW:       make duckdb-raw dbt-build-duckdb   (Phase 4)
+# The daily DAG, backfilled locally:       make airflow-up airflow-backfill START=.. END=..   (Phase 5)
 
 .DEFAULT_GOAL := help
 RUN := uv run --env-file .env
@@ -19,7 +20,9 @@ CHUNK ?= month
         snowflake-keygen snowflake-whoami snowflake-init seed-salesforce ingest ingest-all \
         check-ingestion spark-usage load-usage check-usage check-usage-snowflake \
         snowflake-keygen-dbt duckdb-raw dbt-deps dbt-build-duckdb dbt-build-snowflake \
-        dbt-debug-snowflake dbt-docs test-dbt check-identity check-dbt-parity
+        dbt-debug-snowflake dbt-docs test-dbt check-identity check-dbt-parity \
+        airflow-build airflow-up airflow-down airflow-test airflow-backfill airflow-runs \
+        check-backfill ci-sample ci-build
 
 help:
 	@grep -E '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  %-18s %s\n", $$1, $$2}'
@@ -33,8 +36,8 @@ setup: ## Install Python 3.11 and dependencies with uv
 up: .env ## Start Postgres and wait until it is healthy
 	docker compose up -d --wait postgres
 
-down: ## Stop containers (keeps the Postgres volume)
-	docker compose down
+down: ## Stop all containers, Airflow included (keeps the Postgres and Airflow volumes)
+	docker compose --profile airflow --profile airflow-cli down
 
 generate: ## Run all generators in dependency order
 	uv run python -m generators.pipeline --target-events $(TARGET_EVENTS) \
@@ -158,3 +161,54 @@ check-dbt-parity: .env ## Phase 4: every dbt model identical on DuckDB and Snowf
 dbt-docs: dbt-deps ## Generate the dbt docs site from DuckDB and serve it on :8080
 	$(DBT) docs generate $(DBT_DIRS) --target duckdb
 	$(DBT) docs serve $(DBT_DIRS) --port 8080
+
+# --- Phase 5: Airflow + CI ---------------------------------------------------------------
+# Airflow runs in Docker (profile `airflow` in docker-compose.yml) with the repo mounted, so
+# DAG and pipeline edits need no rebuild; only a change to uv.lock or airflow/ does.
+# Two DAGs from one file: c360_daily (Snowflake) and c360_daily_local (DuckDB).
+
+AIRFLOW := docker compose --profile airflow
+AIRFLOW_CLI := docker compose run --rm -q
+DAG ?= c360_daily_local
+REPROCESS ?= completed
+
+airflow-build: .env ## Build the Airflow image (Airflow 3.4, Cosmos, Java 21, project venv)
+	$(AIRFLOW) build airflow-init
+
+airflow-up: .env dbt-deps ## Start Airflow + the sources; UI on http://localhost:8081
+	$(AIRFLOW) up -d --wait
+
+airflow-down: ## Stop Airflow only (the sources keep running)
+	$(AIRFLOW) stop airflow-apiserver airflow-scheduler airflow-dag-processor airflow-db
+
+airflow-test: .env dbt-deps ## DAG integrity tests, inside the Airflow image (parses as the scheduler does)
+	$(AIRFLOW_CLI) -e AIRFLOW__COSMOS__ENABLE_CACHE_DBT_LS=False -w /opt/c360/airflow \
+		airflow-cli python -m pytest
+
+# START and END are business days (São Paulo dates), both included. A run's logical date
+# is São Paulo midnight (02:00 or 03:00 UTC), so the range is passed as 00:00 UTC on START
+# to 12:00 UTC on END: exactly those days, whatever the DST offset.
+# REPROCESS=completed re-runs days that already ran (the point of a backfill here).
+# Airflow 3 holds a paused DAG's backfill runs in the queue, so the DAG is unpaused first.
+# That can't start anything else: end_date is in the past and catchup is off.
+# --max-active-runs 1: a backfill has its own run limit, and the DAG's max_active_runs=1
+# doesn't apply to it. Days must run one at a time (full rebuilds, one DuckDB writer).
+airflow-backfill: ## Backfill business days: make airflow-backfill START=2017-10-14 END=2017-10-16 [DAG=c360_daily]
+	@test -n "$(START)" -a -n "$(END)" || (echo "Set START and END (YYYY-MM-DD, inclusive)"; exit 1)
+	$(AIRFLOW) exec airflow-scheduler airflow dags unpause $(DAG)
+	$(AIRFLOW) exec airflow-scheduler airflow backfill create --dag-id $(DAG) \
+		--from-date $(START)T00:00:00+00:00 --to-date $(END)T12:00:00+00:00 \
+		--reprocess-behavior $(REPROCESS) --max-active-runs 1
+
+airflow-runs: ## List the DAG's runs and their states [DAG=c360_daily]
+	$(AIRFLOW) exec airflow-scheduler airflow dags list-runs $(DAG)
+
+ci-sample: ## Re-cut the committed ~1% Olist sample for CI from data/olist/
+	uv run python -m scripts.make_ci_sample
+
+ci-build: .env up ## What CI runs: the whole pipeline on the Olist sample, dbt build on DuckDB (data/ci/)
+	$(RUN) scripts/ci_build.sh
+
+check-backfill: .env ## Phase 5: backfill START..END twice through Airflow; every table must be unchanged [DAG=]
+	@test -n "$(START)" -a -n "$(END)" || (echo "Set START and END (YYYY-MM-DD, inclusive)"; exit 1)
+	$(RUN) python -u -m scripts.check_backfill --dag $(DAG) --start $(START) --end $(END)

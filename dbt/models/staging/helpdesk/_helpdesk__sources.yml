@@ -5,7 +5,9 @@ sources:
       original JSON (VARIANT) with the few keys the loader filters on.
     schema: raw
     config:
-      loaded_at_field: _loaded_at
+      # Freshness = time since the last successful load in RAW.LOAD_LOG, so a load whose
+      # window had no rows still counts (see macros/last_successful_load.sql).
+      loaded_at_query: "{{ last_successful_load(this) }}"
       freshness:
         warn_after: {count: 26, period: hour}
         error_after: {count: 50, period: hour}

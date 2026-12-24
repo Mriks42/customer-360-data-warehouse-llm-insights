@@ -62,8 +62,19 @@ PG_TABLES: tuple[PgTable, ...] = (
     PgTable("customers", "customers t"),
     PgTable("geolocation", "geolocation t"),
     PgTable("orders", "orders t", window_column="t.updated_at"),
-    PgTable("order_items", "order_items t JOIN orders o USING (order_id)", "o.updated_at"),
-    PgTable("order_payments", "order_payments t JOIN orders o USING (order_id)", "o.updated_at"),
+    # Every table in from_sql is schema-qualified, the joined one too: an unqualified
+    # name only resolves if the login role happens to be named like the schema
+    # (Postgres searches "$user" first). Locally it was; in CI it isn't.
+    PgTable(
+        "order_items",
+        f"order_items t JOIN {PG_SCHEMA}.orders o USING (order_id)",
+        "o.updated_at",
+    ),
+    PgTable(
+        "order_payments",
+        f"order_payments t JOIN {PG_SCHEMA}.orders o USING (order_id)",
+        "o.updated_at",
+    ),
     PgTable("order_reviews", "order_reviews t", window_column="t.review_answer_timestamp"),
 )
 PG_TABLES_BY_NAME = {t.name: t for t in PG_TABLES}

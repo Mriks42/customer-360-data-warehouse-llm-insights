@@ -1,0 +1,5 @@
+# Installed into Airflow's own environment in the image (airflow/Dockerfile), with the
+# official Airflow 3.4.0 constraints file. Only what the scheduler and DAG parsing need:
+# the pipeline code (ingestion, Spark, dbt) runs in a separate venv built from uv.lock.
+astronomer-cosmos==1.16.0  # renders the dbt project as Airflow tasks
+pytest==9.2.0              # DAG integrity tests (make airflow-test); same version as uv.lock

@@ -1,6 +1,58 @@
-# Local source systems. Variables come from .env (docker compose reads it automatically).
-# Airflow joins this file in Phase 5.
+# Local services. Variables come from .env (docker compose reads it automatically).
+#   postgres, helpdesk-api   the source systems (make up / make api)
+#   airflow-*                the orchestrator (Phase 5), only with `--profile airflow`
+#                            (make airflow-up), so the sources can run without it
 name: c360
+
+# Shared by every Airflow container. The image (airflow/Dockerfile) holds Airflow, Cosmos,
+# Java and the project venv; the code is mounted read-only from the repo, so editing a DAG
+# or the pipeline needs no rebuild (only a change to uv.lock does).
+x-airflow-common: &airflow-common
+  build:
+    context: .
+    dockerfile: airflow/Dockerfile
+  image: c360-airflow:3.4.0
+  profiles: [airflow]
+  # The pipeline's own settings (Snowflake, Salesforce, helpdesk token, Slack webhook).
+  env_file: [.env]
+  environment:
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    # At most 4 tasks at once: enough for the ingest fan-out, and it bounds memory (Spark
+    # alone takes ~3 GB) inside Docker Desktop's VM.
+    AIRFLOW__CORE__PARALLELISM: "4"
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+    AIRFLOW__CORE__DAGS_FOLDER: /opt/c360/airflow/dags
+    AIRFLOW__DAG_PROCESSOR__MIN_FILE_PROCESS_INTERVAL: "60"
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg://airflow:${AIRFLOW_DB_PASSWORD:?set AIRFLOW_DB_PASSWORD in .env}@airflow-db/airflow
+    # Airflow 3: tasks report to the API server (Task SDK) instead of writing to the DB.
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://airflow-apiserver:8080/execution/
+    AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET:?set AIRFLOW_JWT_SECRET in .env}
+    # Encrypts variables and connections stored in the metadata DB. Without a fixed key each
+    # container makes up its own at start, and none can read what another one stored.
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:?set AIRFLOW_FERNET_KEY in .env}
+    # The UI as seen from the laptop: links in alerts (the task's log) must use this address,
+    # not the container's own port 8080.
+    AIRFLOW__API__BASE_URL: http://localhost:8081
+    # Local only: no login, everyone is admin. The UI port is bound to 127.0.0.1 below.
+    AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_ALL_ADMINS: "true"
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
+    PYTHONDONTWRITEBYTECODE: "1"  # the repo is mounted read-only
+    # Slack alerts (optional): the DAG attaches the notifier only if SLACK_WEBHOOK_URL is set.
+    AIRFLOW_CONN_SLACK_ALERTS: '{"conn_type": "slackwebhook", "password": "${SLACK_WEBHOOK_URL:-}"}'
+    # The pipeline seen from inside the compose network, overriding .env's laptop values.
+    POSTGRES_HOST: postgres
+    POSTGRES_PORT: "5432"
+    HELPDESK_API_URL: http://helpdesk-api:8000
+    SNOWFLAKE_PRIVATE_KEY_PATH: /opt/c360-keys/c360_loader_key.p8
+    SNOWFLAKE_DBT_PRIVATE_KEY_PATH: /opt/c360-keys/c360_dbt_key.p8
+    DUCKDB_PATH: /opt/c360/data/duckdb/customer_360.duckdb
+  volumes:
+    - .:/opt/c360:ro
+    - ./data:/opt/c360/data                 # Spark output and the DuckDB file are written here
+    - ${HOME}/.snowflake:/opt/c360-keys:ro  # the encrypted private keys (never in the repo)
+    - airflow-logs:/opt/airflow/logs
+  user: "${AIRFLOW_UID:-50000}:0"
 
 services:
   postgres:
@@ -31,12 +83,96 @@ services:
       # Read-only: the API serves what the ticket generator wrote; it never modifies it.
       - ./data/generated/helpdesk:/data:ro
     ports:
-      - "8000:8000"
+      # Host port configurable (HELPDESK_PORT), like Postgres's, so the project can run next
+      # to other local services. Inside the compose network it's always helpdesk-api:8000.
+      - "${HELPDESK_PORT:-8000}:8000"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
       interval: 3s
       timeout: 3s
       retries: 30
 
+  # --- Airflow (Phase 5) ------------------------------------------------------------------
+
+  # Airflow's metadata database: its own container, not the Olist Postgres. That one plays
+  # a source system, and a source system shouldn't hold the orchestrator's state.
+  airflow-db:
+    image: postgres:16
+    profiles: [airflow]
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: ${AIRFLOW_DB_PASSWORD:?set AIRFLOW_DB_PASSWORD in .env}
+      POSTGRES_DB: airflow
+    volumes:
+      - airflow-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U airflow -d airflow"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  # One-off: create or upgrade the metadata schema, and the 1-slot pool that serializes
+  # every task touching the DuckDB file (DuckDB allows one writing process at a time).
+  airflow-init:
+    <<: *airflow-common
+    command:
+      - bash
+      - -c
+      - airflow db migrate && airflow pools set duckdb 1 "One writer at a time on the local DuckDB file"
+    depends_on:
+      airflow-db: {condition: service_healthy}
+
+  airflow-apiserver:
+    <<: *airflow-common
+    command: api-server
+    ports:
+      - "127.0.0.1:8081:8080"  # 8080 on the laptop is `make dbt-docs`
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/api/v2/monitor/health"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 30s
+    depends_on: &airflow-depends-on
+      airflow-db: {condition: service_healthy}
+      airflow-init: {condition: service_completed_successfully}
+
+  # LocalExecutor: the scheduler runs the tasks itself, so it's the container that needs
+  # the sources (Postgres, helpdesk API) to be up. No triggerer: nothing is deferrable
+  # (the sensor uses reschedule mode).
+  airflow-scheduler:
+    <<: *airflow-common
+    command: scheduler
+    healthcheck:
+      test: ["CMD-SHELL", "airflow jobs check --job-type SchedulerJob --local"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    depends_on:
+      <<: *airflow-depends-on
+      postgres: {condition: service_healthy}
+      helpdesk-api: {condition: service_healthy}
+
+  airflow-dag-processor:
+    <<: *airflow-common
+    command: dag-processor
+    healthcheck:
+      test: ["CMD-SHELL", "airflow jobs check --job-type DagProcessorJob --local"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    depends_on: *airflow-depends-on
+
+  # For one-off commands and the DAG tests: `docker compose run --rm airflow-cli <command>`.
+  # Its own profile and no dependencies: the tests only parse the DAGs.
+  airflow-cli:
+    <<: *airflow-common
+    profiles: [airflow-cli]
+    command: ["airflow", "version"]
+
 volumes:
   pgdata:
+  airflow-db:
+  airflow-logs:

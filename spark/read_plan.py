@@ -24,12 +24,15 @@ before the window and about 21 hours after it.
 
 from __future__ import annotations
 
+import argparse
+import sys
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from generators.config import Config
-from ingestion.windows import Window
+from ingestion.windows import Window, parse_date
 
 SAO_PAULO = ZoneInfo("America/Sao_Paulo")
 SESSION_GAP = timedelta(minutes=30)  # a gap of MORE than this starts a new session
@@ -128,3 +131,47 @@ def check_history_complete(processed: set[date], local_history: Window) -> None:
             f"{len(missing)} São Paulo day(s) have no sessions built ({shown}); "
             f"run the Spark job for them before rebuilding the daily table"
         )
+
+
+def missing_partitions(window: Window, history: History, usage_dir: Path) -> list[date]:
+    """The UTC partitions a run for `window` would read that haven't been delivered yet.
+
+    Same rule as the Spark job (job.raw_files): a partition is delivered when its folder
+    exists; an empty folder is a day without events. Days outside the history are never
+    required, because plan_read only asks for days inside it.
+    """
+    plan = plan_read(window, history)
+    return [day for day in plan.partitions if not (usage_dir / f"dt={day}").is_dir()]
+
+
+NOT_READY_EXIT = 3  # not 1 (any Python crash) or 2 (bad arguments): the sensor waits only on 3
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Readiness check for the Airflow sensor: exit 0 when every raw partition the Spark
+    job needs for [start, end) São Paulo days has arrived, NOT_READY_EXIT otherwise.
+
+        python -m spark.read_plan --start 2017-10-15 --end 2017-10-16
+    """
+    from spark.paths import default_spark_paths
+
+    parser = argparse.ArgumentParser(prog="python -m spark.read_plan", description=main.__doc__)
+    parser.add_argument("--start", type=parse_date, required=True, help="São Paulo day")
+    parser.add_argument("--end", type=parse_date, required=True, help="exclusive")
+    args = parser.parse_args(argv)
+
+    window = Window(args.start, args.end)
+    history = simulated_history()
+    usage_dir = default_spark_paths().usage_logs
+    needed = plan_read(window, history).partitions
+    missing = missing_partitions(window, history, usage_dir)
+    print(f"window {window} needs UTC partitions {[str(d) for d in needed]} in {usage_dir}")
+    if missing:
+        print(f"not delivered yet: {[str(d) for d in missing]}")
+        return NOT_READY_EXIT
+    print("all delivered")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
